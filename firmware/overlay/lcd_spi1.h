@@ -38,5 +38,6 @@ struct ps_lcd_spi1 {
 bool ps_lcd_spi1_init(struct ps_lcd_spi1 *panel, struct ps_lcd_spi_bus bus);
 void ps_lcd_spi1_offer(struct ps_lcd_spi1 *panel, const struct ps_lcd_status *status);
 void ps_lcd_spi1_step(struct ps_lcd_spi1 *panel, uint32_t now_us, uint32_t now_ms);
+void ps_lcd_spi1_rp2040_prepare(void);
 struct ps_lcd_spi_bus ps_lcd_spi1_rp2040_bus(void);
 #endif

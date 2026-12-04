@@ -9,6 +9,7 @@
 #include "session_policy.h"
 #include "fault_policy.h"
 #include "probe.h"
+#include "lcd_service.h"
 #include <string.h>
 
 _Static_assert(DAP_PACKET_SIZE == PS_PACKET_SIZE, "packet size mismatch");
@@ -217,7 +218,9 @@ void dap_thread(void *ptr) {
     (void)ptr;
     DAP_Setup();
     for (;;) {
-        if (!dap_worker_step()) vTaskDelay(1);
+        const bool worked = dap_worker_step();
+        ps_lcd_dap_status(probe_requested_swclk_hz());
+        if (!worked) vTaskDelay(1);
     }
 }
 

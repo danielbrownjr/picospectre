@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "lcd_service.h"
+
+enum {
+    MIN_SERVICE_US = 400,
+    MAX_SERVICE_GAP_US = 800,
+    STATUS_MAX_AGE_US = 250000,
+    OFFER_US = 50000,
+};
+
+void ps_lcd_publish(struct ps_lcd_mailbox *box, uint64_t now, uint32_t value)
+{
+    const uint32_t sequence = atomic_load(&box->sequence);
+    atomic_store(&box->sequence, sequence + 1u);
+    atomic_store(&box->time_low, (uint32_t)now);
+    atomic_store(&box->time_high, (uint32_t)(now >> 32));
+    atomic_store(&box->value, value);
+    atomic_store(&box->sequence, sequence + 2u);
+}
+
+bool ps_lcd_sample(const struct ps_lcd_mailbox *box, uint64_t now, uint32_t *value)
+{
+    const uint32_t sequence = atomic_load(&box->sequence);
+    if (sequence & 1u) return false;
+    const uint32_t low = atomic_load(&box->time_low);
+    const uint32_t high = atomic_load(&box->time_high);
+    const uint32_t sample = atomic_load(&box->value);
+    const uint64_t stamp = ((uint64_t)high << 32) | low;
+    if (sequence != atomic_load(&box->sequence) || !stamp || stamp > now ||
+        now - stamp >= STATUS_MAX_AGE_US) return false;
+    *value = sample;
+    return true;
+}
+
+void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
+                         const struct ps_lcd_mailbox *dap, const struct ps_lcd_mailbox *uart)
+{
+    if (service->starved || service->panel.dashboard.state == PS_LCD_DISABLED) return;
+    if (service->started) {
+        const uint64_t gap = now - service->previous;
+        if (gap < MIN_SERVICE_US) return;
+        if (gap > MAX_SERVICE_GAP_US) {
+            /* No catch-up burst or retries following scheduling starvation.
+             * The transport watchdog has its own independent policy. */
+            service->panel.bus.park(service->panel.bus.ctx);
+            service->panel.dashboard.state = PS_LCD_DISABLED;
+            service->starved = true;
+            return;
+        }
+        service->elapsed_us += (uint16_t)gap;
+        if (service->elapsed_us >= 1000u) {
+            service->elapsed_us -= 1000u;
+            ++service->service_ms;
+        }
+    }
+    if (!service->started || now - service->offered >= OFFER_US) {
+        struct ps_lcd_status status = {0};
+        uint32_t requested, activity;
+        if (ps_lcd_sample(dap, now, &requested) && requested)
+            status.requested_hz = (struct ps_lcd_metric){true, requested};
+        if (ps_lcd_sample(uart, now, &activity) && activity <= 1u)
+            status.uart = activity ? PS_LCD_ACTIVE : PS_LCD_IDLE;
+        ps_lcd_spi1_offer(&service->panel, &status);
+        service->offered = now;
+    }
+    service->started = true;
+    service->previous = now;
+    ps_lcd_spi1_step(&service->panel, (uint32_t)now, service->service_ms);
+}

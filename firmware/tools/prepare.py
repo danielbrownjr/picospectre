@@ -130,25 +130,20 @@ def prepare(upstream, sdk, output):
                         stage / "include/board_picospectre_config.h")
         shutil.copyfile(ROOT / "overlay/clock_policy.h",
                         stage / "include/clock_policy.h")
-        shutil.copyfile(ROOT / "overlay/lcd_dashboard.h", stage / "include/lcd_dashboard.h")
-        shutil.copyfile(ROOT / "overlay/lcd_dashboard.c", stage / "src/lcd_dashboard.c")
-        shutil.copyfile(ROOT / "overlay/lcd_spi1.h", stage / "include/lcd_spi1.h")
-        for name in ("lcd_spi1.c", "lcd_spi1_rp2040.c"):
+        for name in ("lcd_dashboard.h", "lcd_spi1.h", "lcd_service.h",
+                     "lcd_fault.h", "lcd_fault_rp2040.h"):
+            shutil.copyfile(ROOT / "overlay" / name, stage / "include" / name)
+        for name in ("lcd_dashboard.c", "lcd_spi1.c", "lcd_spi1_rp2040.c",
+                     "lcd_service.c", "lcd_service_rp2040.c"):
             shutil.copyfile(ROOT / "overlay" / name, stage / "src" / name)
-        # Compile the isolated display module for this target without giving it
-        # an entry point or linking it into the parked transport firmware.
         patch(stage / "CMakeLists.txt", "pico_add_extra_outputs(debugprobe)",
-              "pico_add_extra_outputs(debugprobe)\n\n"
-              "add_library(picospectre_dashboard STATIC src/lcd_dashboard.c)\n"
-              "target_include_directories(picospectre_dashboard PRIVATE include)\n"
-              "target_compile_options(picospectre_dashboard PRIVATE "
-              "-Wall -Wextra -Werror -fstack-usage)\n"
-              "add_library(picospectre_lcd_spi1 STATIC src/lcd_spi1.c src/lcd_spi1_rp2040.c)\n"
-              "target_include_directories(picospectre_lcd_spi1 PRIVATE include)\n"
-              "target_link_libraries(picospectre_lcd_spi1 PRIVATE "
-              "picospectre_dashboard hardware_spi hardware_clocks hardware_resets hardware_gpio)\n"
-              "target_compile_options(picospectre_lcd_spi1 PRIVATE "
-              "-Wall -Wextra -Werror -fstack-usage)")
+              "target_sources(debugprobe PRIVATE src/lcd_dashboard.c src/lcd_spi1.c "
+              "src/lcd_spi1_rp2040.c src/lcd_service.c src/lcd_service_rp2040.c)\n"
+              "target_link_libraries(debugprobe PRIVATE hardware_spi)\n"
+              "set_source_files_properties(src/lcd_dashboard.c src/lcd_spi1.c "
+              "src/lcd_spi1_rp2040.c src/lcd_service.c src/lcd_service_rp2040.c "
+              'PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")\n'
+              "pico_add_extra_outputs(debugprobe)")
         patch(stage / "include/board_config.h",
               "#if defined(RASPBERRYPI_DEBUG_PROBE)",
               '#if defined(PICOSPECTRE_GEEK)\n#include "board_picospectre_config.h"\n#elif defined(RASPBERRYPI_DEBUG_PROBE)')
@@ -201,6 +196,12 @@ def prepare(upstream, sdk, output):
         patch(stage / "src/probe.h",
               "void probe_set_swclk_freq(uint freq_khz);",
               "bool probe_set_swclk_hz(uint32_t hz);\nuint32_t probe_get_swclk_hz(void);")
+        patch(stage / "src/probe.c", "uint32_t probe_get_swclk_hz(void) {",
+              "/* DAP owner only. Publish the accepted request, not the estimate. */\n"
+              "uint32_t probe_requested_swclk_hz(void) { return requested_swclk_hz; }\n\n"
+              "uint32_t probe_get_swclk_hz(void) {")
+        patch(stage / "src/probe.h", "uint32_t probe_get_swclk_hz(void);",
+              "uint32_t probe_get_swclk_hz(void);\nuint32_t probe_requested_swclk_hz(void);")
         patch(stage / "src/sw_dp_pio.c",
               "/* Slight hack - we're not bitbashing so we need to set baudrate off the DAP's delay cycles.\n * Ideally we don't want calls to udiv everywhere... */\n#define MAKE_KHZ(x) (CPU_CLOCK / (2000 * ((x) + 1)))\nvolatile uint32_t cached_delay = 0;\n\n",
               "/* Clock is set directly in Hz by DAP_SWJ_Clock. */\n\n")

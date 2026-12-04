@@ -27,6 +27,8 @@ bool usbd_edpt_xfer(uint8_t p,uint8_t e,uint8_t *buf,uint16_t n) {
     ++submits; submitted_ep=e; submitted_buf=buf; submitted_len=n;
     return !fail_submit;
 }
+uint32_t probe_requested_swclk_hz(void) { return 1000000; }
+void ps_lcd_dap_status(uint32_t hz) { (void)hz; assert(!held); }
 void DAP_Setup(void) { assert(!held && in_worker); ++setups; }
 void probe_cancel(void) {
     assert(!held && in_worker);

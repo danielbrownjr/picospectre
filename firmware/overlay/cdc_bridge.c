@@ -85,10 +85,12 @@ bool cdc_task(void) {
     }
     open_session();
     if (!active) return false;
+    bool worked = false;
     uart_hw_t *hw = uart_get_hw(PROBE_UART_INTERFACE);
     for (unsigned i = 0; i < PS_UART_BUDGET &&
          uart_is_readable(PROBE_UART_INTERFACE); ++i) {
-        uint32_t word = hw->dr;
+        const uint32_t word = hw->dr;
+        worked = true;
         if (word & (UART_UARTDR_OE_BITS | UART_UARTDR_BE_BITS |
                     UART_UARTDR_PE_BITS | UART_UARTDR_FE_BITS)) {
             rx_error_events = ps_uart_saturate(rx_error_events);
@@ -104,8 +106,9 @@ bool cdc_task(void) {
         int32_t byte = tud_cdc_read_char();
         if (byte < 0) break;
         hw->dr = (uint8_t)byte;
+        worked = true;
     }
-    return false;
+    return worked;
 }
 
 void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *coding) {
