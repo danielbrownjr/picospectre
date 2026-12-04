@@ -45,13 +45,14 @@ void ps_lcd_format(struct ps_lcd_frame *frame, const struct ps_lcd_status *statu
 size_t ps_lcd_render_span(const struct ps_lcd_frame *frame, int32_t x, int32_t y,
                           size_t pixels, uint8_t *out, size_t capacity);
 
-enum ps_lcd_io_result { PS_LCD_IO_DONE, PS_LCD_IO_BUSY, PS_LCD_IO_ERROR };
+enum ps_lcd_io_result { PS_LCD_IO_DONE, PS_LCD_IO_BUSY, PS_LCD_IO_ERROR, PS_LCD_IO_PROGRESS };
 
 struct ps_lcd_transport {
     void *context;
     /* All callbacks are bounded and nonblocking. write receives at most 64
      * bytes. BUSY may advance a pending operation; retries get the same span.
-     * DONE means the span is complete. Do not retain the pixel pointer. */
+     * PROGRESS resets the no-progress counter; the backend must enforce
+     * a hard operation deadline. DONE means the span is complete. Do not retain the pixel pointer. */
     enum ps_lcd_io_result (*write)(void *context, uint16_t x, uint16_t y,
                                   const uint8_t *data, size_t bytes);
     enum ps_lcd_io_result (*recover)(void *context);
@@ -72,7 +73,7 @@ struct ps_lcd_dashboard {
     uint16_t x, y;
     uint32_t wait_started, faults;
     uint8_t busy, failures;
-    bool has_status, complete;
+    bool has_status, complete, defer_retry_reset;
     enum ps_lcd_state state;
 };
 
@@ -81,6 +82,7 @@ struct ps_lcd_dashboard {
  * now_ms is monotonic modulo 2^32, with intervals shorter than one wrap. */
 bool ps_lcd_init(struct ps_lcd_dashboard *lcd, struct ps_lcd_transport io);
 void ps_lcd_offer(struct ps_lcd_dashboard *lcd, const struct ps_lcd_status *status);
+void ps_lcd_record_fault(struct ps_lcd_dashboard *lcd);
 void ps_lcd_step(struct ps_lcd_dashboard *lcd, uint32_t now_ms);
 
 #endif

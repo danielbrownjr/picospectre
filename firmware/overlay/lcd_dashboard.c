@@ -178,19 +178,24 @@ void ps_lcd_offer(struct ps_lcd_dashboard *lcd, const struct ps_lcd_status *stat
     lcd->has_status = true;
 }
 
-static bool finished(struct ps_lcd_dashboard *lcd, enum ps_lcd_io_result result)
+void ps_lcd_record_fault(struct ps_lcd_dashboard *lcd)
 {
-    if (result == PS_LCD_IO_DONE) {
-        lcd->busy = 0;
-        return true;
-    }
-    if (result == PS_LCD_IO_BUSY && ++lcd->busy < PS_LCD_BUSY_LIMIT) return false;
-
     if (lcd->faults < UINT32_MAX) ++lcd->faults;
     ++lcd->failures;
     lcd->busy = 0;
     lcd->complete = false;
     lcd->state = PS_LCD_QUIESCE;
+}
+
+static bool finished(struct ps_lcd_dashboard *lcd, enum ps_lcd_io_result result)
+{
+    if (result == PS_LCD_IO_DONE || result == PS_LCD_IO_PROGRESS) {
+        lcd->busy = 0;
+        return result == PS_LCD_IO_DONE;
+    }
+    if (result == PS_LCD_IO_BUSY && ++lcd->busy < PS_LCD_BUSY_LIMIT) return false;
+
+    ps_lcd_record_fault(lcd);
     return false;
 }
 
@@ -223,7 +228,7 @@ void ps_lcd_step(struct ps_lcd_dashboard *lcd, uint32_t now_ms)
         lcd->x = 0;
         if (++lcd->y == PS_LCD_HEIGHT) {
             lcd->complete = true;
-            lcd->failures = 0;
+            if (!lcd->defer_retry_reset) lcd->failures = 0;
             lcd->wait_started = now_ms;
             lcd->state = PS_LCD_WAITING;
         }

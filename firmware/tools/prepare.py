@@ -132,6 +132,9 @@ def prepare(upstream, sdk, output):
                         stage / "include/clock_policy.h")
         shutil.copyfile(ROOT / "overlay/lcd_dashboard.h", stage / "include/lcd_dashboard.h")
         shutil.copyfile(ROOT / "overlay/lcd_dashboard.c", stage / "src/lcd_dashboard.c")
+        shutil.copyfile(ROOT / "overlay/lcd_spi1.h", stage / "include/lcd_spi1.h")
+        for name in ("lcd_spi1.c", "lcd_spi1_rp2040.c"):
+            shutil.copyfile(ROOT / "overlay" / name, stage / "src" / name)
         # Compile the isolated display module for this target without giving it
         # an entry point or linking it into the parked transport firmware.
         patch(stage / "CMakeLists.txt", "pico_add_extra_outputs(debugprobe)",
@@ -139,6 +142,12 @@ def prepare(upstream, sdk, output):
               "add_library(picospectre_dashboard STATIC src/lcd_dashboard.c)\n"
               "target_include_directories(picospectre_dashboard PRIVATE include)\n"
               "target_compile_options(picospectre_dashboard PRIVATE "
+              "-Wall -Wextra -Werror -fstack-usage)\n"
+              "add_library(picospectre_lcd_spi1 STATIC src/lcd_spi1.c src/lcd_spi1_rp2040.c)\n"
+              "target_include_directories(picospectre_lcd_spi1 PRIVATE include)\n"
+              "target_link_libraries(picospectre_lcd_spi1 PRIVATE "
+              "picospectre_dashboard hardware_spi hardware_clocks hardware_resets hardware_gpio)\n"
+              "target_compile_options(picospectre_lcd_spi1 PRIVATE "
               "-Wall -Wextra -Werror -fstack-usage)")
         patch(stage / "include/board_config.h",
               "#if defined(RASPBERRYPI_DEBUG_PROBE)",
