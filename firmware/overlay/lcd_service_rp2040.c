@@ -48,10 +48,17 @@ void ps_lcd_uart_status(bool worked)
     activity = false;
 }
 
+static uint32_t span_clock(void *unused)
+{
+    (void)unused;
+    return time_us_32();
+}
+
 void ps_lcd_thread(void *unused)
 {
     (void)unused;
     (void)ps_lcd_spi1_init(&service.panel, ps_lcd_spi1_rp2040_bus());
+    ps_lcd_spi1_set_clock(&service.panel, span_clock);
     for (;;) {
         const uint64_t now = read_time();
         if (now) ps_lcd_service_step(&service, now, &dap_mailbox, &uart_mailbox);

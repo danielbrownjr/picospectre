@@ -14,7 +14,7 @@ static void park(void *ctx)
     p->dirty = false;
     p->dispatch_late = false;
     p->powered = false;
-    p->stage = 0;
+    p->stage = p->control_busy = 0;
     p->phase = PS_SPI_START;
 }
 
@@ -31,6 +31,32 @@ static void axis(uint8_t bytes[4], unsigned first, unsigned last)
     bytes[1] = (uint8_t)first;
     bytes[2] = (uint8_t)(last >> 8);
     bytes[3] = (uint8_t)last;
+}
+
+static enum ps_lcd_io_result shift_span_segment(struct ps_lcd_spi1 *p, uint32_t now)
+{
+    const uint8_t commands[] = {0x2a, 0x2b, 0x2c};
+    uint8_t range[4];
+    const bool is_data = (p->stage % 2) != 0;
+    const uint8_t *bytes = &commands[p->stage / 2];
+    uint8_t count = 1;
+    if (p->stage == 1 || p->stage == 3) {
+        const unsigned first = p->stage == 1 ? X_OFFSET + p->x : Y_OFFSET + p->y;
+        axis(range, first, p->stage == 1 ? first + p->size / 2 - 1 : first);
+        bytes = range;
+        count = sizeof range;
+    } else if (p->stage == 5) {
+        bytes = p->payload;
+        count = p->size;
+    }
+
+    enum ps_lcd_io_result result = p->bus.shift(p->bus.ctx, is_data, bytes, count, now);
+    if (result != PS_LCD_IO_DONE) return result;
+    if (++p->stage != 6) return PS_LCD_IO_PROGRESS;
+    p->stage = 0;
+    p->dirty = false;
+    p->dispatch_late = false;
+    return PS_LCD_IO_DONE;
 }
 
 static enum ps_lcd_io_result write_span(void *ctx, uint16_t x, uint16_t y,
@@ -51,28 +77,27 @@ static enum ps_lcd_io_result write_span(void *ctx, uint16_t x, uint16_t y,
                memcmp(p->payload, data, size)) return PS_LCD_IO_ERROR;
     if (p->now_us - p->span_since >= PS_LCD_TRANSFER_US) return PS_LCD_IO_ERROR;
 
-    const uint8_t commands[] = {0x2a, 0x2b, 0x2c};
-    uint8_t range[4];
-    const bool is_data = (p->stage % 2) != 0;
-    const uint8_t *bytes = &commands[p->stage / 2];
-    uint8_t count = 1;
-    if (p->stage == 1 || p->stage == 3) {
-        const unsigned first = p->stage == 1 ? X_OFFSET + x : Y_OFFSET + y;
-        axis(range, first, p->stage == 1 ? first + size / 2 - 1 : first);
-        bytes = range;
-        count = sizeof range;
-    } else if (p->stage == 5) {
-        bytes = p->payload;
-        count = p->size;
-    }
+    if (!p->clock_us) return shift_span_segment(p, p->now_us);
 
-    enum ps_lcd_io_result result = p->bus.shift(p->bus.ctx, is_data, bytes, count, p->now_us);
-    if (result != PS_LCD_IO_DONE) return result;
-    if (++p->stage != 6) return PS_LCD_IO_PROGRESS;
-    p->stage = 0;
-    p->dirty = false;
-    p->dispatch_late = false;
-    return PS_LCD_IO_DONE;
+    bool progressed = false;
+    for (unsigned poll = 0; poll < PS_LCD_SLICE_POLLS; ++poll) {
+        const uint32_t now = p->clock_us(p->bus.ctx);
+        /* A preemption can consume the slice. Re-evaluate scheduling on
+         * the next dispatch, without doing I/O past the absolute deadline. */
+        if (now - p->now_us >= PS_LCD_SLICE_US) {
+            if (!poll) return PS_LCD_IO_PROGRESS;
+            break;
+        }
+        if (now - p->span_since >= PS_LCD_TRANSFER_US) {
+            /* Let the caller recheck the elapsed dispatch gap before
+             * attributing the expiry. No further bus transaction here. */
+            return PS_LCD_IO_PROGRESS;
+        }
+        const enum ps_lcd_io_result result = shift_span_segment(p, now);
+        if (result == PS_LCD_IO_DONE || result == PS_LCD_IO_ERROR) return result;
+        progressed |= result == PS_LCD_IO_PROGRESS;
+    }
+    return progressed ? PS_LCD_IO_PROGRESS : PS_LCD_IO_BUSY;
 }
 
 bool ps_lcd_spi1_init(struct ps_lcd_spi1 *p, struct ps_lcd_spi_bus bus)
@@ -83,6 +108,11 @@ bool ps_lcd_spi1_init(struct ps_lcd_spi1 *p, struct ps_lcd_spi_bus bus)
     const bool ready = ps_lcd_init(&p->dashboard, (struct ps_lcd_transport){p, write_span, recover, park});
     p->dashboard.defer_retry_reset = true;
     return ready;
+}
+
+void ps_lcd_spi1_set_clock(struct ps_lcd_spi1 *p, uint32_t (*clock_us)(void *ctx))
+{
+    p->clock_us = clock_us;
 }
 
 void ps_lcd_spi1_offer(struct ps_lcd_spi1 *p, const struct ps_lcd_status *status)
@@ -100,11 +130,12 @@ void ps_lcd_spi1_suspend(struct ps_lcd_spi1 *p)
     }
 }
 
-bool ps_lcd_spi1_schedule_expired(struct ps_lcd_spi1 *p, uint32_t now_us, bool late)
+bool ps_lcd_spi1_schedule_expired(struct ps_lcd_spi1 *p, uint32_t now_us, uint64_t gap)
 {
     if (!p->dirty && p->phase != PS_SPI_INIT && p->phase != PS_SPI_DISPLAY_ON)
         return false;
-    p->dispatch_late |= late;
+    if (gap >= PS_LCD_TRANSFER_US) return true;
+    p->dispatch_late |= gap > PS_LCD_LATE_US;
     const uint32_t began = p->dirty ? p->span_since : p->since;
     return p->dispatch_late && now_us - began >= PS_LCD_TRANSFER_US;
 }
@@ -120,6 +151,20 @@ static void begin_phase(struct ps_lcd_spi1 *p, enum ps_lcd_spi_phase phase)
     p->phase = phase;
     p->since = p->now_us;
     p->dispatch_late = false;
+    p->control_busy = 0;
+}
+
+/* Count lack of progress on actual serviced control steps even when some
+ * dispatches arrive late. SPI selection and data progress clear the count. */
+static bool control_fault(struct ps_lcd_spi1 *p, enum ps_lcd_io_result result)
+{
+    if (result != PS_LCD_IO_BUSY) p->control_busy = 0;
+    if (result == PS_LCD_IO_ERROR ||
+        (result == PS_LCD_IO_BUSY && ++p->control_busy >= PS_LCD_BUSY_LIMIT)) {
+        panel_fault(p);
+        return true;
+    }
+    return false;
 }
 
 static void init_step(struct ps_lcd_spi1 *p)
@@ -131,9 +176,8 @@ static void init_step(struct ps_lcd_spi1 *p)
         return;
     }
     const enum ps_lcd_io_result r = p->bus.shift(p->bus.ctx, data, &init_bytes[p->stage], 1, p->now_us);
-    if (r == PS_LCD_IO_ERROR) {
-        panel_fault(p);
-    } else if (r == PS_LCD_IO_DONE) {
+    if (control_fault(p, r)) return;
+    if (r == PS_LCD_IO_DONE) {
         p->since = p->now_us;
         p->dispatch_late = false;
         if (++p->stage == 1) begin_phase(p, PS_SPI_SLEEP_OUT);
@@ -184,8 +228,8 @@ void ps_lcd_spi1_step(struct ps_lcd_spi1 *p, uint32_t now_us, uint32_t now_ms)
         }
         const uint8_t command = 0x29;
         const enum ps_lcd_io_result r = p->bus.shift(p->bus.ctx, false, &command, 1, now_us);
-        if (r == PS_LCD_IO_ERROR) panel_fault(p);
-        else if (r == PS_LCD_IO_DONE) begin_phase(p, PS_SPI_LIGHT_WAIT);
+        if (control_fault(p, r)) break;
+        if (r == PS_LCD_IO_DONE) begin_phase(p, PS_SPI_LIGHT_WAIT);
         break;
     }
     case PS_SPI_LIGHT_WAIT:

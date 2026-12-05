@@ -15,7 +15,7 @@ _Static_assert(TEXT_X + (PS_LCD_LINE_SIZE - 1) * CELL_WIDTH <= PS_LCD_WIDTH,
                "dashboard lines must fit the logical panel");
 _Static_assert(TEXT_Y + PS_LCD_LINES * LINE_HEIGHT <= PS_LCD_HEIGHT,
                "dashboard rows must fit the logical panel");
-_Static_assert(sizeof(struct ps_lcd_dashboard) <= 448, "dashboard state budget");
+_Static_assert(sizeof(struct ps_lcd_dashboard) <= 464, "dashboard state budget");
 
 /* Original 5x7 glyphs, one row per element. Unlisted glyphs are blank. */
 static const uint8_t glyphs[59][GLYPH_HEIGHT] = {
@@ -199,6 +199,33 @@ static bool finished(struct ps_lcd_dashboard *lcd, enum ps_lcd_io_result result)
     return false;
 }
 
+/* On a retained frame, only redraw the bounding cells of each changed
+ * line, including cells that become blank. Background and geometry are fixed. */
+static void plan_dirty_lines(struct ps_lcd_dashboard *lcd)
+{
+    for (unsigned line = 0; line < PS_LCD_LINES; ++line) {
+        unsigned first = PS_LCD_LINE_SIZE - 1, last = 0;
+        for (unsigned cell = 0; cell < PS_LCD_LINE_SIZE - 1; ++cell) {
+            if (lcd->drawing.lines[line][cell] == lcd->desired.lines[line][cell]) continue;
+            if (cell < first) first = cell;
+            last = cell + 1;
+        }
+        lcd->first[line] = last ? (uint8_t)(TEXT_X + first * CELL_WIDTH) : 0;
+        lcd->end[line] = last ? (uint8_t)(TEXT_X + (last - 1) * CELL_WIDTH + 2 * GLYPH_WIDTH) : 0;
+    }
+}
+
+static bool next_dirty_line(struct ps_lcd_dashboard *lcd)
+{
+    for (; lcd->line < PS_LCD_LINES; ++lcd->line) {
+        if (!lcd->end[lcd->line]) continue;
+        lcd->x = lcd->first[lcd->line];
+        lcd->y = (uint16_t)(TEXT_Y + lcd->line * LINE_HEIGHT);
+        return true;
+    }
+    return false;
+}
+
 void ps_lcd_step(struct ps_lcd_dashboard *lcd, uint32_t now_ms)
 {
     switch (lcd->state) {
@@ -208,14 +235,22 @@ void ps_lcd_step(struct ps_lcd_dashboard *lcd, uint32_t now_ms)
             (now_ms - lcd->wait_started < PS_LCD_FRAME_PAUSE_MS ||
              memcmp(&lcd->desired, &lcd->drawing, sizeof lcd->drawing) == 0))
             return;
+        lcd->full_frame = !lcd->complete;
+        lcd->x = lcd->y = lcd->line = 0;
+        if (!lcd->full_frame) {
+            plan_dirty_lines(lcd);
+            if (!next_dirty_line(lcd)) return;
+        }
         lcd->drawing = lcd->desired;
-        lcd->x = lcd->y = 0;
         lcd->state = PS_LCD_DRAWING;
         return;
 
     case PS_LCD_DRAWING: {
+        const unsigned end = lcd->full_frame ? PS_LCD_WIDTH : lcd->end[lcd->line];
+        const unsigned remaining = end - lcd->x;
+        const unsigned count = remaining < PS_LCD_SPAN_PIXELS ? remaining : PS_LCD_SPAN_PIXELS;
         size_t pixels = ps_lcd_render_span(&lcd->drawing, lcd->x, lcd->y,
-                                           PS_LCD_SPAN_PIXELS, lcd->span, sizeof lcd->span);
+                                           count, lcd->span, sizeof lcd->span);
         if (!pixels) {
             (void)finished(lcd, PS_LCD_IO_ERROR);
             return;
@@ -224,14 +259,21 @@ void ps_lcd_step(struct ps_lcd_dashboard *lcd, uint32_t now_ms)
                                          lcd->span, pixels * 2))) return;
 
         lcd->x = (uint16_t)(lcd->x + pixels);
-        if (lcd->x < PS_LCD_WIDTH) return;
-        lcd->x = 0;
-        if (++lcd->y == PS_LCD_HEIGHT) {
-            lcd->complete = true;
-            if (!lcd->defer_retry_reset) lcd->failures = 0;
-            lcd->wait_started = now_ms;
-            lcd->state = PS_LCD_WAITING;
+        if (lcd->x < end) return;
+        ++lcd->y;
+        if (lcd->full_frame) {
+            lcd->x = 0;
+            if (lcd->y < PS_LCD_HEIGHT) return;
+        } else {
+            lcd->x = lcd->first[lcd->line];
+            if (lcd->y < TEXT_Y + lcd->line * LINE_HEIGHT + 2 * GLYPH_HEIGHT) return;
+            ++lcd->line;
+            if (next_dirty_line(lcd)) return;
         }
+        lcd->complete = true;
+        if (!lcd->defer_retry_reset) lcd->failures = 0;
+        lcd->wait_started = now_ms;
+        lcd->state = PS_LCD_WAITING;
         return;
     }
 

@@ -13,7 +13,7 @@ enum {
     PS_LCD_LINES = 8,
     PS_LCD_LINE_SIZE = 20,
     PS_LCD_VERSION_SIZE = 13,
-    PS_LCD_FRAME_PAUSE_MS = 250,
+    PS_LCD_FRAME_PAUSE_MS = 50,
     PS_LCD_RETRY_PAUSE_MS = 200,
     PS_LCD_BUSY_LIMIT = 8,
     PS_LCD_FAILURE_LIMIT = 3,
@@ -71,9 +71,10 @@ struct ps_lcd_dashboard {
     struct ps_lcd_frame desired, drawing;
     uint8_t span[PS_LCD_SPAN_PIXELS * 2];
     uint16_t x, y;
+    uint8_t first[PS_LCD_LINES], end[PS_LCD_LINES], line;
     uint32_t wait_started, faults;
     uint8_t busy, failures;
-    bool has_status, complete, defer_retry_reset;
+    bool has_status, complete, defer_retry_reset, full_frame;
     enum ps_lcd_state state;
 };
 

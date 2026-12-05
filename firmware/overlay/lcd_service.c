@@ -3,8 +3,8 @@
 
 enum {
     MIN_SERVICE_US = 400,
-    LATE_SERVICE_US = 800,
     RESUME_STEPS = 4,
+    RESTART_PAUSE_US = 250000,
     STATUS_MAX_AGE_US = 250000,
     OFFER_US = 50000,
 };
@@ -41,24 +41,23 @@ void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
         const uint64_t gap = now - service->previous;
         if (gap < MIN_SERVICE_US) return;
         service->previous = now;
-        const bool late = gap > LATE_SERVICE_US;
+        const bool late = gap > PS_LCD_LATE_US;
 
-        if (service->resume_steps) {
-            if (late) service->resume_steps = RESUME_STEPS;
-            else --service->resume_steps;
-            if (service->resume_steps) return;
+        if (service->resume_at) {
+            if (late) service->timely_steps = 0;
+            else if (service->timely_steps < RESUME_STEPS) ++service->timely_steps;
+            if (now < service->resume_at || service->timely_steps < RESUME_STEPS) return;
+            service->resume_at = 0;
         }
 
-        if ((late && service->last_late) || gap >= PS_LCD_TRANSFER_US ||
-            ps_lcd_spi1_schedule_expired(&service->panel, (uint32_t)now, late)) {
-            /* Quiesce once, then let transport run while waiting for a
-             * short run of on-time dispatches. Never extend a transfer. */
+        /* An idle or unexpired panel can safely wait. An expired
+         * transaction must be discarded instead of catching up. */
+        if (ps_lcd_spi1_schedule_expired(&service->panel, (uint32_t)now, gap)) {
             ps_lcd_spi1_suspend(&service->panel);
-            service->resume_steps = RESUME_STEPS;
-            service->last_late = false;
+            service->resume_at = now + RESTART_PAUSE_US;
+            service->timely_steps = 0;
             return;
         }
-        service->last_late = late;
     }
     if (!service->started || now - service->offered >= OFFER_US) {
         struct ps_lcd_status status = {0};

@@ -8,7 +8,7 @@
 struct fixture {
     unsigned calls, parks, spans, received, queued;
     uint32_t selected_at;
-    bool light, selected, stuck;
+    bool light, selected, stuck, stuck_init;
 };
 
 static bool start_bus(void *ctx)
@@ -43,7 +43,6 @@ static void light_bus(void *ctx, bool enabled)
 static enum ps_lcd_io_result shift_bus(void *ctx, bool data, const uint8_t *bytes,
                                       uint8_t size, uint32_t now)
 {
-    (void)bytes;
     struct fixture *f = ctx;
     ++f->calls;
     if (!f->selected) {
@@ -52,7 +51,8 @@ static enum ps_lcd_io_result shift_bus(void *ctx, bool data, const uint8_t *byte
         return PS_LCD_IO_PROGRESS;
     }
     assert(now - f->selected_at >= 1);
-    if (f->stuck && data && size > 4) return PS_LCD_IO_BUSY;
+    if ((f->stuck && data && size > 4) ||
+        (f->stuck_init && !data && bytes[0] == 0x11)) return PS_LCD_IO_BUSY;
     /* Nominal 1–2 MHz transfers finish each <=8-byte batch before
      * the next dispatch. First drain that batch, then queue another. */
     f->received = f->queued;
@@ -121,7 +121,7 @@ static uint64_t wait_for_light(struct simulation *sim)
 
 static void test_single_gaps(void)
 {
-    const unsigned gaps[] = {1000, 3200, 25000};
+    const unsigned gaps[] = {801, 1000, 3200, 25000, 1000000};
     for (unsigned i = 0; i < sizeof gaps / sizeof *gaps; ++i) {
         struct simulation sim;
         initialize(&sim, 1);
@@ -132,7 +132,7 @@ static void test_single_gaps(void)
         wait_for_light(&sim);
         assert(sim.f.spans == 1080);
         assert(sim.s.panel.dashboard.faults == 0);
-        if (gaps[i] == 25000) assert(sim.f.parks == 1);
+        if (gaps[i] >= 25000) assert(sim.f.parks == 1);
         else assert(sim.f.parks == 0);
     }
 }
@@ -156,8 +156,16 @@ static void test_rollover_and_saturation(void)
     assert(sim.f.spans == 1080 && sim.f.parks == 0);
     assert(!strcmp(sim.s.panel.dashboard.desired.lines[4], "REQ N/A"));
 
-    tick(&sim, 3200);
-    tick(&sim, 3200);
+    tick(&sim, 900);
+    tick(&sim, 900);
+    tick(&sim, 1000000);
+    assert(sim.f.light && sim.f.parks == 0);
+
+    /* Change one live field and interrupt an in-flight dirty span. */
+    ps_lcd_publish(&sim.uart, sim.now, 1);
+    for (unsigned i = 0; i < 200 && !sim.s.panel.dirty; ++i) tick(&sim, 500);
+    assert(sim.s.panel.dirty);
+    tick(&sim, 35000);
     assert(!sim.f.light && sim.f.parks == 1 && !sim.s.panel.dashboard.faults);
     const unsigned calls = sim.f.calls;
     for (unsigned i = 0; i < 100; ++i) tick(&sim, 25000);
@@ -166,13 +174,32 @@ static void test_rollover_and_saturation(void)
     assert(sim.f.spans == 2160 && sim.s.panel.dashboard.faults == 0);
 }
 
-static void test_stuck_bus(void)
+static void test_repeated_expiry(void)
 {
     struct simulation sim;
     initialize(&sim, 1);
-    sim.f.stuck = true;
+    uint64_t previous_park = 0;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        for (unsigned i = 0; i < 1000 && sim.s.panel.phase != PS_SPI_INIT; ++i)
+            tick(&sim, 500);
+        assert(sim.s.panel.phase == PS_SPI_INIT);
+        tick(&sim, 35000);
+        assert(sim.f.parks == attempt + 1 && !sim.s.panel.dashboard.faults);
+        if (previous_park) assert(sim.now - previous_park >= 250000);
+        previous_park = sim.now;
+    }
+    wait_for_light(&sim);
+    assert(sim.f.parks == 4 && !sim.s.panel.dashboard.faults);
+}
+
+static void test_stuck_bus(bool init, bool intermittent)
+{
+    struct simulation sim;
+    initialize(&sim, 1);
+    sim.f.stuck_init = init;
+    sim.f.stuck = !init;
     for (unsigned i = 0; i < 10000 && sim.s.panel.dashboard.state != PS_LCD_DISABLED; ++i)
-        tick(&sim, 500);
+        tick(&sim, intermittent && i % 50 == 0 ? 1200 : 500);
     assert(sim.s.panel.dashboard.state == PS_LCD_DISABLED);
     assert(sim.s.panel.dashboard.faults == 3 && !sim.f.light);
 }
@@ -182,5 +209,9 @@ int main(void)
     test_mailbox();
     test_single_gaps();
     test_rollover_and_saturation();
-    test_stuck_bus();
+    test_repeated_expiry();
+    test_stuck_bus(true, false);
+    test_stuck_bus(false, false);
+    test_stuck_bus(true, true);
+    test_stuck_bus(false, true);
 }
