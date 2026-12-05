@@ -33,6 +33,12 @@ bool ps_lcd_sample(const struct ps_lcd_mailbox *box, uint64_t now, uint32_t *val
     return true;
 }
 
+void ps_lcd_service_finished(struct ps_lcd_service *service, uint64_t started, uint64_t ended)
+{
+    if (service->started && service->previous == started)
+        service->completed = ended;
+}
+
 void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
                          const struct ps_lcd_mailbox *dap, const struct ps_lcd_mailbox *uart)
 {
@@ -40,11 +46,16 @@ void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
     if (service->started) {
         const uint64_t gap = now - service->previous;
         if (gap < MIN_SERVICE_US) return;
-        service->previous = now;
-        const bool late = gap > PS_LCD_LATE_US;
+        /* vTaskDelay begins after the slice. Give the relative 450–500 us
+         * delay plus dispatch slack, without counting normal LCD work.
+         * An exceptionally long execution interval may itself have been
+         * interrupted so long that it provided no useful observations. */
+        const uint64_t execution = service->completed - service->previous;
+        const uint64_t wait = execution > PS_LCD_LATE_US ? gap : now - service->completed;
+        service->previous = service->completed = now;
 
         if (service->resume_at) {
-            if (late) service->timely_steps = 0;
+            if (wait > PS_LCD_LATE_US) service->timely_steps = 0;
             else if (service->timely_steps < RESUME_STEPS) ++service->timely_steps;
             if (now < service->resume_at || service->timely_steps < RESUME_STEPS) return;
             service->resume_at = 0;
@@ -52,7 +63,7 @@ void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
 
         /* An idle or unexpired panel can safely wait. An expired
          * transaction must be discarded instead of catching up. */
-        if (ps_lcd_spi1_schedule_expired(&service->panel, (uint32_t)now, gap)) {
+        if (ps_lcd_spi1_schedule_expired(&service->panel, (uint32_t)now, wait)) {
             ps_lcd_spi1_suspend(&service->panel);
             service->resume_at = now + RESTART_PAUSE_US;
             service->timely_steps = 0;
@@ -70,6 +81,6 @@ void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
         service->offered = now;
     }
     service->started = true;
-    service->previous = now;
+    service->previous = service->completed = now;
     ps_lcd_spi1_step(&service->panel, (uint32_t)now, (uint32_t)(now / 1000u));
 }

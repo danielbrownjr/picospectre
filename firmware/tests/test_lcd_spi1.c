@@ -152,9 +152,56 @@ static void test_deadline_with_persistent_progress(void)
     assert(!m.span_count && m.parks == 1 && !m.light && !panel.dirty);
 }
 
+struct deadline_bus {
+    uint32_t began, clock;
+    unsigned calls;
+};
+
+static uint32_t read_clock(void *ctx)
+{
+    return ((struct deadline_bus *)ctx)->clock++;
+}
+
+static enum ps_lcd_io_result never_complete(void *ctx, bool data, const uint8_t *bytes,
+                                              uint8_t size, uint32_t now)
+{
+    struct deadline_bus *bus = ctx;
+    (void)data;
+    (void)bytes;
+    (void)size;
+    assert(now - bus->began < PS_LCD_TRANSFER_US);
+    ++bus->calls;
+    return PS_LCD_IO_PROGRESS;
+}
+
+static void test_mid_slice_absolute_deadline(uint32_t began)
+{
+    struct deadline_bus bus = {.began = began, .clock = began};
+    struct ps_lcd_spi1 panel = {
+        .bus = {.ctx = &bus, .shift = never_complete},
+        .clock_us = read_clock,
+    };
+    const uint8_t data[64] = {0};
+    panel.now_us = began;
+    assert(write_span(&panel, 0, 0, data, sizeof data) == PS_LCD_IO_PROGRESS);
+    assert(panel.dirty && bus.calls == PS_LCD_SLICE_US);
+
+    /* This dispatch has slice time left, but only two microseconds of the
+     * original transaction remain. Equality itself must issue no shift. */
+    panel.now_us = bus.clock = began + PS_LCD_TRANSFER_US - 2u;
+    unsigned calls = bus.calls;
+    assert(write_span(&panel, 0, 0, data, sizeof data) == PS_LCD_IO_PROGRESS);
+    assert(bus.calls == calls + 2);
+    panel.now_us = bus.clock = began + PS_LCD_TRANSFER_US;
+    assert(write_span(&panel, 0, 0, data, sizeof data) == PS_LCD_IO_ERROR);
+    assert(bus.calls == calls + 2);
+}
+
 int main(void)
 {
     test_frame_and_idle();
     test_finite_retry();
     test_deadline_with_persistent_progress();
+    test_mid_slice_absolute_deadline(1000u);
+    test_mid_slice_absolute_deadline(UINT32_MAX - 10000u);
 }

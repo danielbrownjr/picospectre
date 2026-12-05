@@ -61,7 +61,13 @@ void ps_lcd_thread(void *unused)
     ps_lcd_spi1_set_clock(&service.panel, span_clock);
     for (;;) {
         const uint64_t now = read_time();
-        if (now) ps_lcd_service_step(&service, now, &dap_mailbox, &uart_mailbox);
+        if (now) {
+            ps_lcd_service_step(&service, now, &dap_mailbox, &uart_mailbox);
+            /* Reconstruct completion across a low-word rollover without
+             * another high/low/high read or touching the RTOS tick lock. */
+            const uint32_t elapsed = time_us_32() - (uint32_t)now;
+            ps_lcd_service_finished(&service, now, now + elapsed);
+        }
         vTaskDelay(service.panel.dashboard.state == PS_LCD_DISABLED ? 20000 : PS_LCD_SERVICE_TICKS);
     }
 }

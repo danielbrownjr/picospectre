@@ -23,11 +23,13 @@ void ps_lcd_thread(void *unused);
 
 struct ps_lcd_service {
     struct ps_lcd_spi1 panel;
-    uint64_t previous, offered, resume_at;
+    uint64_t previous, completed, offered, resume_at;
     uint8_t timely_steps;
     bool started;
 };
 
+/* Record completion immediately before the LCD task's relative delay. */
+void ps_lcd_service_finished(struct ps_lcd_service *service, uint64_t started, uint64_t ended);
 void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
                          const struct ps_lcd_mailbox *dap, const struct ps_lcd_mailbox *uart);
 #endif

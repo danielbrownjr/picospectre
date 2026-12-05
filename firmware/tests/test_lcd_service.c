@@ -174,6 +174,25 @@ static void test_rollover_and_saturation(void)
     assert(sim.f.spans == 2160 && sim.s.panel.dashboard.faults == 0);
 }
 
+static void test_expected_wake(void)
+{
+    struct simulation sim;
+    initialize(&sim, (uint64_t)UINT32_MAX - 150000u);
+    for (unsigned i = 0; i < 1000 && !sim.s.panel.dirty; ++i) tick(&sim, 500);
+    assert(sim.s.panel.dirty);
+
+    /* End of normal work plus a normal tick-rounded sleep. The raw
+     * start-to-start gap exceeds 800 us; the sleep did not. */
+    ps_lcd_service_finished(&sim.s, sim.now, sim.now + 350);
+    tick(&sim, 825);
+    assert(sim.s.panel.dirty && sim.s.panel.missed_us == 0);
+    ps_lcd_service_finished(&sim.s, sim.now, sim.now + 350);
+    tick(&sim, 1550);
+    assert(sim.s.panel.dirty && sim.s.panel.missed_us == 400);
+    /* An observation across the raw timer wrap remains monotonic. */
+    assert(sim.now > UINT32_MAX);
+}
+
 static void test_repeated_expiry(void)
 {
     struct simulation sim;
@@ -210,6 +229,7 @@ int main(void)
     test_single_gaps();
     test_rollover_and_saturation();
     test_repeated_expiry();
+    test_expected_wake();
     test_stuck_bus(true, false);
     test_stuck_bus(false, false);
     test_stuck_bus(true, true);

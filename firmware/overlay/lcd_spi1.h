@@ -34,11 +34,11 @@ struct ps_lcd_spi1 {
     struct ps_lcd_spi_bus bus;
     uint32_t (*clock_us)(void *ctx);
     uint32_t now_us, since, span_since;
-    uint16_t x, y;
+    uint16_t x, y, missed_us;
     uint8_t stage, size, control_busy;
     uint8_t payload[PS_LCD_SPAN_PIXELS * 2];
     enum ps_lcd_spi_phase phase;
-    bool dirty, powered, dispatch_late;
+    bool dirty, powered;
 };
 
 /* Initialization and first frame are held dark. No scheduler or USB entry
@@ -51,7 +51,7 @@ void ps_lcd_spi1_offer(struct ps_lcd_spi1 *panel, const struct ps_lcd_status *st
 void ps_lcd_spi1_suspend(struct ps_lcd_spi1 *panel);
 /* A delayed dispatch can explain an otherwise expired in-flight operation.
  * The wall-clock deadline still expires and the pending transfer is cancelled. */
-bool ps_lcd_spi1_schedule_expired(struct ps_lcd_spi1 *panel, uint32_t now_us, uint64_t gap);
+bool ps_lcd_spi1_schedule_expired(struct ps_lcd_spi1 *panel, uint32_t now_us, uint64_t wait);
 void ps_lcd_spi1_step(struct ps_lcd_spi1 *panel, uint32_t now_us, uint32_t now_ms);
 void ps_lcd_spi1_rp2040_prepare(void);
 struct ps_lcd_spi_bus ps_lcd_spi1_rp2040_bus(void);

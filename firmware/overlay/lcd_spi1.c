@@ -3,7 +3,12 @@
 
 #include <string.h>
 
-enum { X_OFFSET = 40, Y_OFFSET = 53 };
+enum {
+    X_OFFSET = 40, Y_OFFSET = 53,
+    /* If more than a third of the operation budget was lost to scheduling,
+     * there were too few timely opportunities to attribute an expiry. */
+    MIN_OBSERVABLE_US = 20000,
+};
 _Static_assert(X_OFFSET + PS_LCD_WIDTH <= 320 && Y_OFFSET + PS_LCD_HEIGHT <= 240,
                "viewport must fit controller RAM");
 
@@ -12,7 +17,7 @@ static void park(void *ctx)
     struct ps_lcd_spi1 *p = ctx;
     p->bus.park(p->bus.ctx);
     p->dirty = false;
-    p->dispatch_late = false;
+    p->missed_us = 0;
     p->powered = false;
     p->stage = p->control_busy = 0;
     p->phase = PS_SPI_START;
@@ -55,7 +60,7 @@ static enum ps_lcd_io_result shift_span_segment(struct ps_lcd_spi1 *p, uint32_t 
     if (++p->stage != 6) return PS_LCD_IO_PROGRESS;
     p->stage = 0;
     p->dirty = false;
-    p->dispatch_late = false;
+    p->missed_us = 0;
     return PS_LCD_IO_DONE;
 }
 
@@ -130,14 +135,19 @@ void ps_lcd_spi1_suspend(struct ps_lcd_spi1 *p)
     }
 }
 
-bool ps_lcd_spi1_schedule_expired(struct ps_lcd_spi1 *p, uint32_t now_us, uint64_t gap)
+bool ps_lcd_spi1_schedule_expired(struct ps_lcd_spi1 *p, uint32_t now_us, uint64_t wait)
 {
     if (!p->dirty && p->phase != PS_SPI_INIT && p->phase != PS_SPI_DISPLAY_ON)
         return false;
-    if (gap >= PS_LCD_TRANSFER_US) return true;
-    p->dispatch_late |= gap > PS_LCD_LATE_US;
+    /* The full-width wait also covers long gaps across raw timer wrap. */
+    if (wait >= PS_LCD_TRANSFER_US) return true;
+    if (wait > PS_LCD_LATE_US) {
+        const unsigned missed = p->missed_us + (unsigned)wait - PS_LCD_LATE_US;
+        p->missed_us = missed < PS_LCD_TRANSFER_US ? (uint16_t)missed : PS_LCD_TRANSFER_US;
+    }
     const uint32_t began = p->dirty ? p->span_since : p->since;
-    return p->dispatch_late && now_us - began >= PS_LCD_TRANSFER_US;
+    return now_us - began >= PS_LCD_TRANSFER_US &&
+           p->missed_us > PS_LCD_TRANSFER_US - MIN_OBSERVABLE_US;
 }
 
 static void panel_fault(struct ps_lcd_spi1 *p)
@@ -150,7 +160,7 @@ static void begin_phase(struct ps_lcd_spi1 *p, enum ps_lcd_spi_phase phase)
 {
     p->phase = phase;
     p->since = p->now_us;
-    p->dispatch_late = false;
+    p->missed_us = 0;
     p->control_busy = 0;
 }
 
@@ -179,7 +189,7 @@ static void init_step(struct ps_lcd_spi1 *p)
     if (control_fault(p, r)) return;
     if (r == PS_LCD_IO_DONE) {
         p->since = p->now_us;
-        p->dispatch_late = false;
+        p->missed_us = 0;
         if (++p->stage == 1) begin_phase(p, PS_SPI_SLEEP_OUT);
         if (p->stage == sizeof init_bytes) {
             p->stage = 0;
