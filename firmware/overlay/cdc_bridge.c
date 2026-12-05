@@ -3,9 +3,9 @@
  * Offline startup guard still prevents any device operation. */
 #include <pico/stdlib.h>
 #include <hardware/uart.h>
+#include <hardware/clocks.h>
+#include <hardware/resets.h>
 #include <hardware/regs/uart.h>
-#include "FreeRTOS.h"
-#include "task.h"
 #include "tusb.h"
 #include "probe_config.h"
 #include "uart_policy.h"
@@ -61,15 +61,47 @@ static bool may_drive(void) {
                               format_valid) && tud_cdc_connected();
 }
 
+/* RP2040 PL011 setup from reset. Keep CR disabled until the LCR write
+ * latches the baud divisors and programs framing and FIFO in one operation.
+ * The pinned SDK's enabled-UART helpers wait for an in-flight character. */
+static uint32_t configure_uart(void) {
+    const uint32_t clock = clock_get_hz(UART_CLOCK_NUM(PROBE_UART_INTERFACE));
+    if (!clock) return 0;
+
+    uart_deinit(PROBE_UART_INTERFACE);
+    unreset_block_num_wait_blocking(uart_get_reset_num(PROBE_UART_INTERFACE));
+    uart_hw_t *hw = uart_get_hw(PROBE_UART_INTERFACE);
+    hw->cr = 0;
+
+    /* Match the pinned SDK's rounding and representable divider clamps. */
+    const uint32_t rounded = (8u * clock / format.baud) + 1u;
+    uint32_t integer = rounded >> 7;
+    uint32_t fraction = (rounded & 0x7fu) >> 1;
+    if (integer == 0 || integer >= 65535u) {
+        integer = integer == 0 ? 1u : 65535u;
+        fraction = 0;
+    }
+    hw->ibrd = integer;
+    hw->fbrd = fraction;
+    uint32_t lcr = ((uint32_t)(format.bits - 5u) << UART_UARTLCR_H_WLEN_LSB) |
+                   UART_UARTLCR_H_FEN_BITS;
+    if (format.stop == 2) lcr |= UART_UARTLCR_H_STP2_BITS;
+    if (format.parity) lcr |= UART_UARTLCR_H_PEN_BITS;
+    if (format.parity == 2) lcr |= UART_UARTLCR_H_EPS_BITS;
+    hw_write_masked(&hw->lcr_h, lcr, UART_UARTLCR_H_WLEN_BITS | UART_UARTLCR_H_FEN_BITS |
+                    UART_UARTLCR_H_STP2_BITS | UART_UARTLCR_H_PEN_BITS | UART_UARTLCR_H_EPS_BITS);
+    hw->cr = UART_UARTCR_UARTEN_BITS | UART_UARTCR_TXE_BITS | UART_UARTCR_RXE_BITS;
+#if !PICO_UART_NO_DMACR_ENABLE
+    hw->dmacr = UART_UARTDMACR_TXDMAE_BITS | UART_UARTDMACR_RXDMAE_BITS;
+#endif
+    return (4u * clock) / (64u * integer + fraction);
+}
+
 static void open_session(void) {
     if (active || !may_drive()) return;
     release_pins();
-    effective_baud = uart_init(PROBE_UART_INTERFACE, format.baud);
-    uart_set_format(PROBE_UART_INTERFACE, format.bits,
-                    format.stop == 2 ? 2 : 1,
-                    format.parity == 1 ? UART_PARITY_ODD :
-                    format.parity == 2 ? UART_PARITY_EVEN : UART_PARITY_NONE);
-    uart_set_fifo_enabled(PROBE_UART_INTERFACE, true);
+    effective_baud = configure_uart();
+    if (!effective_baud) return;
     gpio_set_function(PROBE_UART_RX, GPIO_FUNC_UART);
     gpio_set_function(PROBE_UART_TX, GPIO_FUNC_UART);
     active = true;

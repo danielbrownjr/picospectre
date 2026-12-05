@@ -24,9 +24,8 @@ void ps_lcd_thread(void *unused);
 struct ps_lcd_service {
     struct ps_lcd_spi1 panel;
     uint64_t previous, offered;
-    uint32_t service_ms;
-    uint16_t elapsed_us;
-    bool started, starved;
+    uint8_t resume_steps;
+    bool started, last_late;
 };
 
 void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,

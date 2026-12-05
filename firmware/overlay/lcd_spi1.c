@@ -3,7 +3,7 @@
 
 #include <string.h>
 
-enum { X_OFFSET = 40, Y_OFFSET = 53, TRANSFER_US = 30000 };
+enum { X_OFFSET = 40, Y_OFFSET = 53 };
 _Static_assert(X_OFFSET + PS_LCD_WIDTH <= 320 && Y_OFFSET + PS_LCD_HEIGHT <= 240,
                "viewport must fit controller RAM");
 
@@ -12,6 +12,7 @@ static void park(void *ctx)
     struct ps_lcd_spi1 *p = ctx;
     p->bus.park(p->bus.ctx);
     p->dirty = false;
+    p->dispatch_late = false;
     p->powered = false;
     p->stage = 0;
     p->phase = PS_SPI_START;
@@ -48,7 +49,7 @@ static enum ps_lcd_io_result write_span(void *ctx, uint16_t x, uint16_t y,
         memcpy(p->payload, data, size);
     } else if (p->x != x || p->y != y || p->size != size ||
                memcmp(p->payload, data, size)) return PS_LCD_IO_ERROR;
-    if (p->now_us - p->span_since >= TRANSFER_US) return PS_LCD_IO_ERROR;
+    if (p->now_us - p->span_since >= PS_LCD_TRANSFER_US) return PS_LCD_IO_ERROR;
 
     const uint8_t commands[] = {0x2a, 0x2b, 0x2c};
     uint8_t range[4];
@@ -70,6 +71,7 @@ static enum ps_lcd_io_result write_span(void *ctx, uint16_t x, uint16_t y,
     if (++p->stage != 6) return PS_LCD_IO_PROGRESS;
     p->stage = 0;
     p->dirty = false;
+    p->dispatch_late = false;
     return PS_LCD_IO_DONE;
 }
 
@@ -88,6 +90,25 @@ void ps_lcd_spi1_offer(struct ps_lcd_spi1 *p, const struct ps_lcd_status *status
     ps_lcd_offer(&p->dashboard, status);
 }
 
+void ps_lcd_spi1_suspend(struct ps_lcd_spi1 *p)
+{
+    park(p);
+    if (p->dashboard.state == PS_LCD_DRAWING || p->dashboard.state == PS_LCD_WAITING) {
+        p->dashboard.state = PS_LCD_WAITING;
+        p->dashboard.complete = false;
+        p->dashboard.busy = 0;
+    }
+}
+
+bool ps_lcd_spi1_schedule_expired(struct ps_lcd_spi1 *p, uint32_t now_us, bool late)
+{
+    if (!p->dirty && p->phase != PS_SPI_INIT && p->phase != PS_SPI_DISPLAY_ON)
+        return false;
+    p->dispatch_late |= late;
+    const uint32_t began = p->dirty ? p->span_since : p->since;
+    return p->dispatch_late && now_us - began >= PS_LCD_TRANSFER_US;
+}
+
 static void panel_fault(struct ps_lcd_spi1 *p)
 {
     ps_lcd_record_fault(&p->dashboard);
@@ -98,17 +119,23 @@ static void begin_phase(struct ps_lcd_spi1 *p, enum ps_lcd_spi_phase phase)
 {
     p->phase = phase;
     p->since = p->now_us;
+    p->dispatch_late = false;
 }
 
 static void init_step(struct ps_lcd_spi1 *p)
 {
     static const uint8_t init_bytes[] = {0x11, 0x3a, 0x05, 0x36, 0x70, 0x21, 0x13};
     const bool data = p->stage == 2 || p->stage == 4;
+    if (p->now_us - p->since >= PS_LCD_TRANSFER_US) {
+        panel_fault(p);
+        return;
+    }
     const enum ps_lcd_io_result r = p->bus.shift(p->bus.ctx, data, &init_bytes[p->stage], 1, p->now_us);
-    if (r == PS_LCD_IO_ERROR || p->now_us - p->since >= TRANSFER_US) {
+    if (r == PS_LCD_IO_ERROR) {
         panel_fault(p);
     } else if (r == PS_LCD_IO_DONE) {
         p->since = p->now_us;
+        p->dispatch_late = false;
         if (++p->stage == 1) begin_phase(p, PS_SPI_SLEEP_OUT);
         if (p->stage == sizeof init_bytes) {
             p->stage = 0;
@@ -151,9 +178,13 @@ void ps_lcd_spi1_step(struct ps_lcd_spi1 *p, uint32_t now_us, uint32_t now_ms)
         else if (p->dashboard.complete && !p->powered) begin_phase(p, PS_SPI_DISPLAY_ON);
         break;
     case PS_SPI_DISPLAY_ON: {
+        if (now_us - p->since >= PS_LCD_TRANSFER_US) {
+            panel_fault(p);
+            break;
+        }
         const uint8_t command = 0x29;
         const enum ps_lcd_io_result r = p->bus.shift(p->bus.ctx, false, &command, 1, now_us);
-        if (r == PS_LCD_IO_ERROR || now_us - p->since >= TRANSFER_US) panel_fault(p);
+        if (r == PS_LCD_IO_ERROR) panel_fault(p);
         else if (r == PS_LCD_IO_DONE) begin_phase(p, PS_SPI_LIGHT_WAIT);
         break;
     }

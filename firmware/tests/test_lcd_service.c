@@ -6,8 +6,9 @@
 #include "../overlay/lcd_service.c"
 
 struct fixture {
-    unsigned calls, parks;
-    bool light;
+    unsigned calls, parks, spans, received, queued;
+    uint32_t selected_at;
+    bool light, selected, stuck;
 };
 
 static bool start_bus(void *ctx)
@@ -22,6 +23,8 @@ static void park_bus(void *ctx)
     ++f->parks;
     ++f->calls;
     f->light = false;
+    f->selected = false;
+    f->queued = f->received = 0;
 }
 
 static void reset_bus(void *ctx, bool release)
@@ -40,12 +43,28 @@ static void light_bus(void *ctx, bool enabled)
 static enum ps_lcd_io_result shift_bus(void *ctx, bool data, const uint8_t *bytes,
                                       uint8_t size, uint32_t now)
 {
-    (void)data;
     (void)bytes;
-    (void)size;
-    (void)now;
-    ++((struct fixture *)ctx)->calls;
-    return PS_LCD_IO_DONE;
+    struct fixture *f = ctx;
+    ++f->calls;
+    if (!f->selected) {
+        f->selected = true;
+        f->selected_at = now;
+        return PS_LCD_IO_PROGRESS;
+    }
+    assert(now - f->selected_at >= 1);
+    if (f->stuck && data && size > 4) return PS_LCD_IO_BUSY;
+    /* Nominal 1–2 MHz transfers finish each <=8-byte batch before
+     * the next dispatch. First drain that batch, then queue another. */
+    f->received = f->queued;
+    if (f->received == size) {
+        if (data && size > 4) ++f->spans;
+        f->received = f->queued = 0;
+        f->selected = false;
+        return PS_LCD_IO_DONE;
+    }
+    const unsigned remaining = size - f->queued;
+    f->queued += remaining < 8 ? remaining : 8;
+    return PS_LCD_IO_PROGRESS;
 }
 
 static void test_mailbox(void)
@@ -70,43 +89,98 @@ static void test_mailbox(void)
     assert(ps_lcd_sample(&box, stamp + 41, &value) && value == 1);
 }
 
-static void test_service(void)
-{
-    struct ps_lcd_mailbox dap = {0}, uart = {0};
-    struct ps_lcd_service s = {0};
-    struct fixture f = {0};
-    struct ps_lcd_spi_bus bus = {&f, start_bus, park_bus, reset_bus, light_bus, shift_bus};
-    uint64_t now = (uint64_t)UINT32_MAX - 10000u;
-    assert(ps_lcd_spi1_init(&s.panel, bus));
-    ps_lcd_publish(&dap, now, UINT32_MAX);
-    ps_lcd_publish(&uart, now, 2);
-    ps_lcd_service_step(&s, now, &dap, &uart);
-    assert(!strcmp(s.panel.dashboard.desired.lines[3], "UART UNKNOWN"));
-    assert(!strcmp(s.panel.dashboard.desired.lines[4], "REQ 4294967295 HZ"));
-    assert(!strcmp(s.panel.dashboard.desired.lines[5], "MEAS N/A"));
-    assert(!strcmp(s.panel.dashboard.desired.lines[6], "ERRORS N/A"));
-    for (unsigned i = 0; i < 12000 && !f.light; ++i) {
-        unsigned calls = f.calls;
-        ps_lcd_service_step(&s, now + 100, &dap, &uart);
-        assert(f.calls == calls);
-        now += i % 2 ? 750 : 500;
-        ps_lcd_service_step(&s, now, &dap, &uart);
-        assert(!s.starved && f.calls - calls <= 1);
-    }
-    assert(f.light && s.panel.dashboard.complete);
-    assert(!strcmp(s.panel.dashboard.desired.lines[4], "REQ N/A"));
+struct simulation {
+    struct ps_lcd_service s;
+    struct ps_lcd_mailbox dap, uart;
+    struct fixture f;
+    uint64_t now;
+};
 
-    /* No CPU budget from USB for the next slot. One park on resumption
-     * discards the pending image, regardless of future tick/IRQ behavior. */
-    ps_lcd_service_step(&s, now + 801, &dap, &uart);
-    assert(s.starved && !f.light && f.parks == 1 && s.panel.dashboard.faults == 0);
-    unsigned calls = f.calls;
-    for (unsigned i = 0; i < 100; ++i) ps_lcd_service_step(&s, now + i * 500, &dap, &uart);
-    assert(f.calls == calls);
+static void initialize(struct simulation *sim, uint64_t start)
+{
+    *sim = (struct simulation){.now = start};
+    struct ps_lcd_spi_bus bus = {&sim->f, start_bus, park_bus, reset_bus, light_bus, shift_bus};
+    assert(ps_lcd_spi1_init(&sim->s.panel, bus));
+}
+
+static void tick(struct simulation *sim, uint32_t gap)
+{
+    const unsigned calls = sim->f.calls;
+    sim->now += gap;
+    ps_lcd_service_step(&sim->s, sim->now, &sim->dap, &sim->uart);
+    assert(sim->f.calls - calls <= 2); /* A failed shift can park immediately. */
+}
+
+static uint64_t wait_for_light(struct simulation *sim)
+{
+    const uint64_t start = sim->now;
+    for (unsigned i = 0; i < 30000 && !sim->f.light; ++i) tick(sim, 500);
+    assert(sim->f.light && sim->s.panel.dashboard.complete);
+    return sim->now - start;
+}
+
+static void test_single_gaps(void)
+{
+    const unsigned gaps[] = {1000, 3200, 25000};
+    for (unsigned i = 0; i < sizeof gaps / sizeof *gaps; ++i) {
+        struct simulation sim;
+        initialize(&sim, 1);
+        /* Inject into an active full-length span near its deadline. */
+        for (unsigned k = 0; k < 1500 && sim.f.queued < 32; ++k) tick(&sim, 500);
+        assert(sim.f.queued == 32 && sim.s.panel.dirty);
+        tick(&sim, gaps[i]);
+        wait_for_light(&sim);
+        assert(sim.f.spans == 1080);
+        assert(sim.s.panel.dashboard.faults == 0);
+        if (gaps[i] == 25000) assert(sim.f.parks == 1);
+        else assert(sim.f.parks == 0);
+    }
+}
+
+static void test_rollover_and_saturation(void)
+{
+    struct simulation sim;
+    initialize(&sim, (uint64_t)UINT32_MAX - 700);
+    ps_lcd_publish(&sim.dap, sim.now, UINT32_MAX);
+    ps_lcd_publish(&sim.uart, sim.now, 2);
+    tick(&sim, 500);
+    assert(!strcmp(sim.s.panel.dashboard.desired.lines[3], "UART UNKNOWN"));
+    assert(!strcmp(sim.s.panel.dashboard.desired.lines[4], "REQ 4294967295 HZ"));
+    assert(!strcmp(sim.s.panel.dashboard.desired.lines[5], "MEAS N/A"));
+    assert(!strcmp(sim.s.panel.dashboard.desired.lines[6], "ERRORS N/A"));
+
+    /* One observation is skipped at the raw timer high-word rollover. */
+    tick(&sim, 1000);
+    const uint64_t first_light = wait_for_light(&sim);
+    assert(first_light > 13000000u && first_light < 14000000u);
+    assert(sim.f.spans == 1080 && sim.f.parks == 0);
+    assert(!strcmp(sim.s.panel.dashboard.desired.lines[4], "REQ N/A"));
+
+    tick(&sim, 3200);
+    tick(&sim, 3200);
+    assert(!sim.f.light && sim.f.parks == 1 && !sim.s.panel.dashboard.faults);
+    const unsigned calls = sim.f.calls;
+    for (unsigned i = 0; i < 100; ++i) tick(&sim, 25000);
+    assert(sim.f.calls == calls && sim.f.parks == 1);
+    wait_for_light(&sim);
+    assert(sim.f.spans == 2160 && sim.s.panel.dashboard.faults == 0);
+}
+
+static void test_stuck_bus(void)
+{
+    struct simulation sim;
+    initialize(&sim, 1);
+    sim.f.stuck = true;
+    for (unsigned i = 0; i < 10000 && sim.s.panel.dashboard.state != PS_LCD_DISABLED; ++i)
+        tick(&sim, 500);
+    assert(sim.s.panel.dashboard.state == PS_LCD_DISABLED);
+    assert(sim.s.panel.dashboard.faults == 3 && !sim.f.light);
 }
 
 int main(void)
 {
     test_mailbox();
-    test_service();
+    test_single_gaps();
+    test_rollover_and_saturation();
+    test_stuck_bus();
 }

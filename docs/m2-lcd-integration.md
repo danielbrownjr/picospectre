@@ -1,6 +1,6 @@
 # Offline M2 LCD integration
 
-The normal boot path establishes dark LCD pins on core 0 before the scheduler starts. It adds one core-0 LCD task at idle priority + 1, below USB at idle + 2. DAP retains its existing core-1 affinity and priority. The candidate keeps the offline guard set and USB VID/PID 0000:0000. Neither transport nor the LCD task starts on an ordinary guarded boot.
+The normal boot path establishes dark LCD pins on core 0 before the scheduler starts. It adds one core-0 LCD task at idle priority + 1, below USB at idle + 2. DAP retains its existing core-1 affinity and priority. The candidate keeps the offline guard set and USB VID/PID 0000:0000. An ordinary guarded boot requests LCD emergency park before it parks GP2–5. Transport and the LCD task stay inactive.
 
 ## Scheduling
 
@@ -8,7 +8,11 @@ The pinned preemptive SMP configuration has a 20 kHz tick, core affinity, time s
 
 The task is preemptible and holds no application lock during panel work. The step can format one status snapshot or render one 32-pixel span and perform bounded peripheral work. It never calls USB, DAP, the transport lock, or the watchdog. USB and DAP each add a constant owner-status check per pass and publish once per 50 ms or less often. The new task does add FreeRTOS delay/dispatch, shared SRAM and bus work. The code gives operation counts and conditional spacing bounds. It leaves real scheduler interference, ISR delay, bus contention and stack high-water for measurement.
 
-A gap above 800 µs parks the panel when the owner resumes and latches display service off separately from panel failures. There is no catch-up or starvation retry. If the owner never runs again, software cannot promise a prompt dark transition from the starvation handler. This design gives transport priority and permits the display to shut down under load. The 3,000 ms watchdog and DAP heartbeat rules retain their existing owner and timing.
+A single gap above 800 µs resynchronizes service without catching up or spending the bus-fault budget. In-flight SPI deadlines continue to use elapsed wall time. If a delayed dispatch contributes to expiry, the service discards the transaction without retrying it or charging a bus fault. Two consecutive late gaps or a gap of 30 ms or more also park the panel. After a scheduler-related park, four consecutive timely dispatches allow reinitialization. Hardware failures observed with timely service still use the existing three-cycle latch and no-progress limit. If delivery of dispatches stops entirely, software cannot promise a prompt dark transition. The 3,000 ms watchdog and DAP heartbeat rules retain their existing owner and timing.
+
+The model still needs about 13.5 seconds to redraw a frame at 500 µs cadence, with first light around 13.7 seconds. At 700 µs cadence the independent review modeled first light around 19 seconds. Throughput and status age remain separate runtime acceptance work. The decoder still freezes status for each frame.
+
+The USB owner opens UART1 with the pads disconnected. It resets the peripheral, programs the pinned SDK's effective baud divisors, framing and FIFO with UARTEN clear, then enables UART and attaches the same GPIOs. This avoids the enabled-UART configuration delays on initial open and line-coding changes. The existing reset-completion handshake and DTR gating remain in place.
 
 ## Status
 
@@ -18,6 +22,6 @@ The DAP slot contains the last accepted requested clock. The USB slot reports wh
 
 ## Fault containment
 
-The fatal path preserves GP2–5 pad output-disable and pull clearing. It also requests BL low, CS high, reset low and high impedance for SCK, MOSI and D/C through RP2040 IO_BANK0 overrides. Normal display writes update only SIO state, pulls and the FUNCSEL field. They leave the emergency fields untouched even if a peer faults between a mux register read and its masked write. Both cores can repeat the emergency set/clear sequence. The fatal path keeps its single watchdog call and full reset fallback, with no SPI wait. A watchdog-marked reboot reasserts the LCD overrides before parking.
+The fatal path preserves GP2–5 pad output-disable and pull clearing. It also requests BL low, CS high, reset low and high impedance for SCK, MOSI and D/C through RP2040 IO_BANK0 overrides. Normal display writes update only SIO state, pulls and the FUNCSEL field. They leave the emergency fields untouched even if a peer faults between a mux register read and its masked write. Both cores can repeat the emergency set/clear sequence. The fatal path keeps its single watchdog call and full reset fallback, with no SPI wait. A watchdog-marked reboot or ordinary offline boot asserts the LCD overrides before parking.
 
 The emergency sequence is ordered and contains multiple bus writes. A peer can continue between writes. Whole-chip reset clears the overrides, and GP25's external pull-up can illuminate before software ownership or during reset. The path depends on entry into the emergency handler and usable memory, clocks and register access. The offline changes establish containment requests and ownership boundaries. Physical fail-dark, exact orientation/offsets, electrical behavior and transport performance remain qualification gates.

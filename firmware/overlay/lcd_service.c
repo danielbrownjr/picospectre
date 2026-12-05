@@ -3,7 +3,8 @@
 
 enum {
     MIN_SERVICE_US = 400,
-    MAX_SERVICE_GAP_US = 800,
+    LATE_SERVICE_US = 800,
+    RESUME_STEPS = 4,
     STATUS_MAX_AGE_US = 250000,
     OFFER_US = 50000,
 };
@@ -35,23 +36,29 @@ bool ps_lcd_sample(const struct ps_lcd_mailbox *box, uint64_t now, uint32_t *val
 void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
                          const struct ps_lcd_mailbox *dap, const struct ps_lcd_mailbox *uart)
 {
-    if (service->starved || service->panel.dashboard.state == PS_LCD_DISABLED) return;
+    if (service->panel.dashboard.state == PS_LCD_DISABLED) return;
     if (service->started) {
         const uint64_t gap = now - service->previous;
         if (gap < MIN_SERVICE_US) return;
-        if (gap > MAX_SERVICE_GAP_US) {
-            /* No catch-up burst or retries following scheduling starvation.
-             * The transport watchdog has its own independent policy. */
-            service->panel.bus.park(service->panel.bus.ctx);
-            service->panel.dashboard.state = PS_LCD_DISABLED;
-            service->starved = true;
+        service->previous = now;
+        const bool late = gap > LATE_SERVICE_US;
+
+        if (service->resume_steps) {
+            if (late) service->resume_steps = RESUME_STEPS;
+            else --service->resume_steps;
+            if (service->resume_steps) return;
+        }
+
+        if ((late && service->last_late) || gap >= PS_LCD_TRANSFER_US ||
+            ps_lcd_spi1_schedule_expired(&service->panel, (uint32_t)now, late)) {
+            /* Quiesce once, then let transport run while waiting for a
+             * short run of on-time dispatches. Never extend a transfer. */
+            ps_lcd_spi1_suspend(&service->panel);
+            service->resume_steps = RESUME_STEPS;
+            service->last_late = false;
             return;
         }
-        service->elapsed_us += (uint16_t)gap;
-        if (service->elapsed_us >= 1000u) {
-            service->elapsed_us -= 1000u;
-            ++service->service_ms;
-        }
+        service->last_late = late;
     }
     if (!service->started || now - service->offered >= OFFER_US) {
         struct ps_lcd_status status = {0};
@@ -65,5 +72,5 @@ void ps_lcd_service_step(struct ps_lcd_service *service, uint64_t now,
     }
     service->started = true;
     service->previous = now;
-    ps_lcd_spi1_step(&service->panel, (uint32_t)now, service->service_ms);
+    ps_lcd_spi1_step(&service->panel, (uint32_t)now, (uint32_t)(now / 1000u));
 }

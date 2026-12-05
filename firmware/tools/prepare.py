@@ -102,6 +102,12 @@ def check_review_invariants(stage):
         raise ValueError("wrong TinyUSB unmount callback")
     if "static volatile const bool offline_only = true;" not in main:
         raise ValueError("offline guard missing")
+    guarded_park = (
+        r"int main\(void\)\s*\{\s*if \(offline_only \|\| watchdog_enable_caused_reboot\(\)\) "
+        r"\{\s*ps_lcd_emergency_park\(\);\s*park\(\);\s*\}"
+    )
+    if not re.search(guarded_park, main):
+        raise ValueError("offline and watchdog startup must request LCD emergency park")
     desc = (stage / "src/usb_descriptors.c").read_text(encoding="utf-8")
     if (desc.count(CDC_ACM_CAPABILITY) != 1
             or desc.count("PICOSPECTRE_CDC_DESCRIPTOR(ITF_NUM_CDC_COM,") != 1

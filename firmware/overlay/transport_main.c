@@ -76,11 +76,10 @@ static void usb_thread(void *arg) {
     }
 }
 int main(void) {
-    if (watchdog_enable_caused_reboot()) {
+    if (offline_only || watchdog_enable_caused_reboot()) {
         ps_lcd_emergency_park();
         park();
     }
-    if (offline_only) park();
     bi_decl_config();
     board_init();
     ps_lcd_spi1_rp2040_prepare();
