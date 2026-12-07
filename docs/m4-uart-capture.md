@@ -39,40 +39,75 @@ The interface requests 400 kHz during initialization and 4 MHz after
 SDHC/SDXC capability verification. It uses SD SPI block addressing and
 single-block commands. SDSC and MMC are rejected.
 
-The logger accepts only an explicitly provisioned, dedicated raw card.
-It does not mount a filesystem or initialize media. Block zero is read-only
-and must start with the 14 ASCII bytes `PICOSPECTRE-M4` and two zero bytes,
-followed by a four-byte little-endian capacity from 1 to 4096 data sectors.
-Bytes 510–511 contain the little-endian CRC-16/XMODEM of bytes 0–509.
-Data sectors start at LBA 1 and an unused sector must contain only 0xff.
-Generic media, foreign sectors, and torn sectors are rejected. Use of any
-physical card, including preparation, remains outside offline qualification.
+The logger accepts only a dedicated raw card with an explicit capture marker.
+It does not mount a filesystem, initialize media, migrate formats or accept a
+generic card. LBA zero is read-only. The marker is checked with CRC-16/XMODEM
+over bytes 0–509, with a little-endian CRC at 510–511. Initialization reads
+the CSD and CID with wire CRC validation. CSD v2 supplies the number of
+addressable 512-byte blocks. Region endpoints are computed in 64 bits and
+checked against that size and the 32-bit command LBA range.
 
-Each written sector starts with `PSUART1` plus a zero byte, followed by five
-little-endian 32-bit values: LBA, record count, cumulative queue drops, UART
-error events and unconfirmed storage records. Up to 40 records follow from
-byte 28. Each 12-byte record contains a little-endian 64-bit dequeue
-timestamp, one received byte and three reserved zero bytes. Byte 508 is one
-for the first sector of a segment and zero otherwise. Remaining padding is
-zero and bytes 510–511 carry the sector CRC. Full batches flush immediately.
-A partial batch flushes on stop or after 100 ms once storage can service it.
+| Marker at bytes 0–15 | Data region | Log sectors |
+| --- | --- | --- |
+| `PICOSPECTRE-M4` then two zero bytes | LBA 1 and 1–4,096 sectors | Legacy `PSUART1` |
+| `PICOSPECTRE-M4C` then a zero byte | Nonzero first LBA at byte 20 and 1–65,536 sectors | Compact `PSUART2` |
 
-A session scans one sector per service pass and selects the first unused
-sector. Each write checks that the destination is still unused, waits for
-the card to finish programming, and confirms exact readback. The logger
-stops at capacity without wrapping. Initialization has a one-second deadline,
-a read has 150 ms, and a write has 300 ms. Scheduling can delay the task's
-observation of a deadline. It deselects the card before reporting failure and
-does not automatically retry a write with an uncertain outcome. That batch
-counts as unconfirmed, even when a later scan finds the data. Pending queue
-entries remain bounded and the producer continues to account for loss.
+Both store the little-endian region length at byte 16. The markers select
+distinct formats. A scan stops on an occupied sector that fails validation
+for the selected format. It does not silently convert or overwrite old data.
+An unused sector must contain only 0xff. Physical provisioning is outside
+offline qualification.
 
-After a storage error, disable capture until the storage worker observes
-OFF before requesting capture again. A new scan can recover an intact prefix
-and append without replaying an ambiguous batch. Damaged or foreign sectors
-stay protected. The status accessor exposes current storage state and
-independently sampled saturated counters to firmware callers. It does not
-add a USB report. Hot-swapping during a capture is unsupported.
+Both log headers contain the eight-byte zero-padded sector magic, then
+little-endian 32-bit LBA, record count, cumulative queue drops, UART error
+events and storage records with uncertain persistence. A legacy sector holds
+up to 40 records from byte 28, each with an eight-byte timestamp, one byte of
+UART data and three zero bytes. A compact sector adds the definitely-not-
+written counter at byte 28 and the absolute timestamp of the first byte at
+byte 32. Records begin at byte 40. Each record contains a little-endian
+16-bit delta from the previous timestamp and the UART byte. The first
+delta is zero. Code 65535 is followed by an eight-byte absolute timestamp
+and then the UART byte. It accommodates long gaps and resets in timestamp
+order without truncation. Regular deltas can cross the timer low-word
+rollover. There are up to 156 compact records, depending on escape density.
+Both formats use a segment-start flag at byte 508, zero padding and a
+sector CRC at bytes 510–511. A sector flushes when the next record will
+not fit, when capture stops, or after a 100 ms staging interval.
+
+Each service pass scans at most one sector. The scan stops on a foreign,
+wrong-LBA, malformed, torn or bad-CRC sector and is capped at 120 seconds
+per attempt. Each write checks that the destination is blank, verifies the
+programming status, and confirms exact readback. The logger stops at
+capacity without wrapping. Initialization has a one-second deadline,
+a read 150 ms, and a write 300 ms. Scheduling can delay observation of a
+deadline. The storage owner releases chip select on failure.
+
+Transient I/O failures schedule up to three retries after 250 ms, 500 ms
+and 1 s of backoff. The next attempt reinitializes and scans. A verified
+write restores the retry budget. A different CID or region after the
+current arm bound to a card requires explicit disable and re-arm.
+Rejected media, an exhausted scan or retry budget, and a full region do
+not retry automatically. Hot-swapping during capture remains unsupported.
+
+Queue drops count entries never queued. UART error events count RX error
+flags with unknown underlying wire loss. Storage counts each discarded
+staged record once. Definitely-not-written means the blank check failed
+or the writer established that no payload was attempted. After the writer
+may have touched payload, a failed status or readback records unconfirmed
+persistence, even if the subsequent scan finds intact data. A failed batch
+is never replayed. Pending ring entries are preserved and can be appended
+after a verified scan. All four counters saturate and are sampled independently.
+The definitely-not-written counter is also stored in compact sectors. Legacy
+layout and existing counter offsets remain compatible.
+
+The deterministic [capture model](../firmware/tools/model_capture.py) assumes
+6.5 ms per protected sector operation, including three SPI transfers,
+programming and software overhead. Under this assumption, the compact
+format sustains modeled 115200 8N1 line rate. At 4,096 sectors dense capacity
+increases from 14.22 s to 55.47 s. At 65,536 sectors the dense upper bound
+is 887.47 s. Sparse data flushes on age, so it will not fill each sector.
+The model also demonstrates counted losses with recurring 30 ms stalls.
+These figures depend on the assumptions and require physical measurement.
 
 Run `PYTHONDONTWRITEBYTECODE=1 sh firmware/tools/test_host.sh` for the
 scripted SPI card, media and UART tests. Follow the

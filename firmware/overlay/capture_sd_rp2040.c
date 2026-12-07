@@ -60,6 +60,7 @@ void ps_capture_get_status(struct ps_capture_status *status) {
     status->queue_dropped = atomic_load(&ps_uart_capture_queue.dropped);
     status->uart_error_events = atomic_load(&ps_uart_capture_queue.rx_errors);
     status->storage_unconfirmed = atomic_load(&storage.unconfirmed);
+    status->storage_not_written = atomic_load(&storage.not_written);
 }
 
 void ps_capture_storage_thread(void *unused) {
@@ -75,6 +76,7 @@ void ps_capture_storage_thread(void *unused) {
     for (;;) {
         const bool enabled = ps_capture_requested() || ps_capture_rx_active();
         ps_capture_storage_step(&storage, &media, &ps_uart_capture_queue, enabled, time_us_64());
-        vTaskDelay(atomic_load(&storage.state) == PS_CAPTURE_OFF ? 20 : 1);
+        const uint32_t state = atomic_load(&storage.state);
+        vTaskDelay(state == PS_CAPTURE_READY || state == PS_CAPTURE_SCANNING ? 1 : 20);
     }
 }

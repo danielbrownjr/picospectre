@@ -69,9 +69,12 @@ static bool simple_command(struct ps_capture_sd *sd, uint8_t index, uint32_t arg
     return finish(sd, end) && ok;
 }
 
-bool ps_capture_sd_initialize(void *context) {
+static bool read_payload(struct ps_capture_sd *sd, uint8_t *data, unsigned size, uint64_t end);
+
+uint64_t ps_capture_sd_initialize(void *context, uint8_t cid[16]) {
     struct ps_capture_sd *sd = context;
     sd->ready = false;
+    sd->blocks = 0;
     sd->prepare(sd->context);
     sd->select(sd->context, false);
     const uint64_t end = sd->now(sd->context) + SD_INIT_US;
@@ -97,33 +100,46 @@ bool ps_capture_sd_initialize(void *context) {
         ok = transfer(sd, 0xff, &extra[i], end);
     const bool finished = finish(sd, end);
     /* OCR power-up complete, block addressed, and 3.2–3.4 V supported. */
-    sd->ready = finished && ok && (extra[0] & 0xc0u) == 0xc0u &&
-                (extra[1] & 0x30u) != 0;
-    if (sd->ready) sd->data_rate(sd->context);
-    return sd->ready;
+    if (!finished || !ok || (extra[0] & 0xc0u) != 0xc0u ||
+        !(extra[1] & 0x30u)) return 0;
+
+    uint8_t csd[16];
+    ok = command(sd, 9, 0, &r1, end) && r1 == SD_READY &&
+         read_payload(sd, csd, sizeof csd, end);
+    if (!finish(sd, end) || !ok || (csd[0] >> 6) != 1 || (csd[5] & 15u) != 9) return 0;
+    const uint32_t c_size = ((uint32_t)(csd[7] & 0x3fu) << 16) |
+                            ((uint32_t)csd[8] << 8) | csd[9];
+    if (c_size < 0x1010u) return 0;
+    ok = command(sd, 10, 0, &r1, end) && r1 == SD_READY &&
+         read_payload(sd, cid, 16, end);
+    if (!finish(sd, end) || !ok) return 0;
+    sd->blocks = ((uint64_t)c_size + 1u) * 1024u;
+    sd->ready = true;
+    sd->data_rate(sd->context);
+    return sd->blocks;
 }
 
-static bool read_payload(struct ps_capture_sd *sd, uint8_t *sector, uint64_t end) {
+static bool read_payload(struct ps_capture_sd *sd, uint8_t *sector, unsigned size, uint64_t end) {
     uint8_t token;
     do {
         if (!transfer(sd, 0xff, &token, end)) return false;
         if (token == 0xffu) sd->pause(sd->context);
     } while (token == 0xffu);
     if (token != SD_DATA_TOKEN) return false;
-    for (unsigned i = 0; i < PS_CAPTURE_SECTOR_SIZE; ++i)
+    for (unsigned i = 0; i < size; ++i)
         if (!transfer(sd, 0xff, &sector[i], end)) return false;
     uint8_t high, low;
     return transfer(sd, 0xff, &high, end) && transfer(sd, 0xff, &low, end) &&
-           (uint16_t)((uint16_t)high << 8 | low) == ps_capture_crc16(sector, PS_CAPTURE_SECTOR_SIZE);
+           (uint16_t)((uint16_t)high << 8 | low) == ps_capture_crc16(sector, size);
 }
 
 bool ps_capture_sd_read(void *context, uint32_t lba, uint8_t *sector) {
     struct ps_capture_sd *sd = context;
-    if (!sd->ready || lba > PS_CAPTURE_MAX_SECTORS) return false;
+    if (!sd->ready || lba >= sd->blocks) return false;
     const uint64_t end = sd->now(sd->context) + SD_READ_US;
     uint8_t r1;
     const bool ok = command(sd, 17, lba, &r1, end) && r1 == SD_READY &&
-                    read_payload(sd, sector, end);
+                    read_payload(sd, sector, PS_CAPTURE_SECTOR_SIZE, end);
     sd->ready = finish(sd, end) && ok;
     return sd->ready;
 }
@@ -143,17 +159,18 @@ static bool write_payload(struct ps_capture_sd *sd, const uint8_t *sector, uint6
     return false;
 }
 
-bool ps_capture_sd_write(void *context, uint32_t lba, const uint8_t *sector) {
+enum ps_capture_write ps_capture_sd_write(void *context, uint32_t lba, const uint8_t *sector) {
     struct ps_capture_sd *sd = context;
-    if (!sd->ready || !lba || lba > PS_CAPTURE_MAX_SECTORS) return false;
+    if (!sd->ready || !lba || lba >= sd->blocks) return PS_CAPTURE_NOT_WRITTEN;
     const uint64_t end = sd->now(sd->context) + SD_WRITE_US;
     uint8_t r1;
-    const bool ok = command(sd, 24, lba, &r1, end) && r1 == SD_READY &&
-                    write_payload(sd, sector, end);
+    const bool can_write = command(sd, 24, lba, &r1, end) && r1 == SD_READY;
+    const bool ok = can_write && write_payload(sd, sector, end);
     const bool finished = finish(sd, end);
     uint8_t r2;
     bool status = ok && finished && command(sd, 13, 0, &r1, end) &&
                   transfer(sd, 0xff, &r2, end) && !r1 && !r2;
     sd->ready = finish(sd, end) && status;
-    return sd->ready;
+    if (sd->ready) return PS_CAPTURE_WRITE_ACCEPTED;
+    return can_write ? PS_CAPTURE_WRITE_UNCERTAIN : PS_CAPTURE_NOT_WRITTEN;
 }

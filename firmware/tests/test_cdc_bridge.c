@@ -62,14 +62,18 @@ uint64_t time_us_64(void) { return stamp++; }
 static uint8_t mock_blocks[2][PS_CAPTURE_SECTOR_SIZE];
 static unsigned capture_passes_during_stall;
 
-static bool mock_mount(void *unused) { (void)unused; return true; }
+static uint64_t mock_mount(void *unused, uint8_t cid[16]) {
+    (void)unused;
+    memset(cid, 1, 16);
+    return 2;
+}
 static bool mock_read(void *unused, uint32_t lba, uint8_t *sector) {
     (void)unused;
     assert(lba < 2);
     memcpy(sector, mock_blocks[lba], PS_CAPTURE_SECTOR_SIZE);
     return true;
 }
-static bool mock_write(void *unused, uint32_t lba, const uint8_t *sector) {
+static enum ps_capture_write mock_write(void *unused, uint32_t lba, const uint8_t *sector) {
     (void)unused;
     assert(lba == 1);
     const unsigned before = usb_reads;
@@ -84,7 +88,7 @@ static bool mock_write(void *unused, uint32_t lba, const uint8_t *sector) {
     }
     assert(usb_reads == before);
     memcpy(mock_blocks[lba], sector, PS_CAPTURE_SECTOR_SIZE);
-    return true;
+    return PS_CAPTURE_WRITE_ACCEPTED;
 }
 
 static void verify_storage_stall(void) {
@@ -167,9 +171,15 @@ int main(void)
     assert(!cdc_task() && readable == 2u);
     assert(!cdc_task() && !readable && prior_usb_reads == usb_reads);
     struct ps_capture_sample sample;
-    assert(pop(&ps_uart_capture_queue, &sample) && sample.time_us == UINT32_MAX && sample.byte == 0x55);
-    assert(pop(&ps_uart_capture_queue, &sample) && sample.time_us == UINT64_C(0x100000000));
+    assert(peek(&ps_uart_capture_queue, &sample) && sample.time_us == UINT32_MAX && sample.byte == 0x55);
+    consume(&ps_uart_capture_queue);
+    assert(peek(&ps_uart_capture_queue, &sample) && sample.time_us == UINT64_C(0x100000000));
+    consume(&ps_uart_capture_queue);
     verify_storage_stall();
+    /* Later DTR edges, without a USB reset masking stale arming. */
+    tud_cdc_line_state_cb(0, false, true);
+    tud_cdc_line_state_cb(0, true, true);
+    assert(!dtr && capturing && !active && !pads[4] && pads[5]);
     ps_capture_request(false);
     assert(!cdc_task() && !active && !capturing && !dtr && !pads[4] && !pads[5]);
     assert(!ps_capture_rx_active());
