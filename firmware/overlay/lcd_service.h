@@ -17,7 +17,7 @@ struct ps_lcd_mailbox {
 void ps_lcd_publish(struct ps_lcd_mailbox *box, uint64_t now, uint32_t value);
 bool ps_lcd_sample(const struct ps_lcd_mailbox *box, uint64_t now, uint32_t *value);
 
-void ps_lcd_dap_status(uint32_t requested_hz);
+void ps_lcd_dap_status(void);
 void ps_lcd_uart_status(bool worked);
 void ps_lcd_thread(void *unused);
 

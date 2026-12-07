@@ -16,9 +16,9 @@ The USB owner opens UART1 with the pads disconnected. It resets the peripheral, 
 
 ## Status
 
-Each transport owner publishes one atomic mailbox, with an odd/even sequence and a split 64-bit timestamp. A display read makes one bounded attempt and rejects a publication in flight or a changed sequence. Aligned native ARM loads and stores with barriers provide the cross-core ordering. No reader or writer acquires a lock. Each owner is coherent independently. A frame can combine owner samples with different timestamps.
+Each transport owner publishes one atomic mailbox, with an odd/even sequence and a split 64-bit timestamp. A display read makes one bounded attempt and rejects a publication in flight or a changed sequence. Aligned native ARM loads and stores with barriers provide the cross-core ordering. The mailbox operations take no application lock. Each owner is coherent independently. A frame can combine owner samples with different timestamps.
 
-The DAP slot contains the last accepted requested clock. The USB slot reports whether the UART worker serviced any bytes in the previous sample interval. Invalid, contended or at least 250 ms old samples are formatted as unknown or unavailable. A complete frame holds a frozen sample and can visibly lag the owners while it draws. Requested Hz conveys neither effective nor measured rate. Measured rate, SWD activity, an aggregate error count and target identity remain unavailable. Firmware version stays unavailable in this status path.
+The DAP slot projects the accepted requested clock from the [connection diagnostics snapshot](m3-connection-diagnostics.md) while the logical mode is SWD. The USB slot reports whether the UART worker serviced any bytes in the previous sample interval. Invalid, contended or at least 250 ms old samples are formatted as unknown or unavailable. A complete frame holds a frozen sample and can visibly lag the owners while it draws. The LCD does not show measured rate, SWD activity, protocol errors or target identity. Firmware version stays unavailable in this status path.
 
 ## Fault containment
 

@@ -281,6 +281,8 @@ def prepare(upstream, sdk, output):
             raise ValueError("expected three SWD ACK exits")
         path.write_text(text.replace(old, "return probe_healthy() ? (uint8_t)ack : DAP_TRANSFER_ERROR;"), encoding="utf-8")
         # Step 3: preserve upstream license and driver registration.
+        shutil.copyfile(ROOT / "overlay/dap_diagnostics.h",
+                        stage / "include/dap_diagnostics.h")
         shutil.copyfile(ROOT / "overlay/dap_packet_policy.h",
                         stage / "include/dap_packet_policy.h")
         patch(stage / "src/tusb_edpt_handler.c",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "lcd_service.h"
+#include "dap_diagnostics.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -23,14 +24,16 @@ static uint64_t read_time(void)
     return ((uint64_t)high << 32) | low;
 }
 
-void ps_lcd_dap_status(uint32_t requested_hz)
+void ps_lcd_dap_status(void)
 {
     static uint32_t last;
     const uint32_t now = time_us_32();
     if (now - last < 50000u) return;
     const uint64_t sampled = read_time();
     if (!sampled) return;
-    ps_lcd_publish(&dap_mailbox, sampled, requested_hz);
+    struct ps_dap_diagnostics dap;
+    ps_dap_get_diagnostics(&dap);
+    ps_lcd_publish(&dap_mailbox, sampled, dap.mode == PS_DAP_SWD ? dap.requested_hz : 0);
     last = now;
 }
 
