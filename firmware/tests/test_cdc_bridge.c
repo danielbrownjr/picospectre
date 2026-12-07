@@ -156,6 +156,11 @@ int main(void)
     verify_open(115207, 67, 52, 0x70);
     const unsigned prior_usb_reads = usb_reads;
     ps_capture_request(true);
+    /* A newly requested capture has not yet been applied by the owner. */
+    tud_cdc_line_state_cb(0, false, false);
+    assert(active && dtr && !capturing);
+    tud_cdc_line_coding_cb(0, &(cdc_line_coding_t){9600, 0, 0, 8});
+    assert(active && format.baud == PROBE_UART_BAUDRATE);
     assert(!cdc_task() && capturing && !active && !dtr);
     assert(!pads[4] && pads[5] && registers.cr == 0x201 && !registers.dmacr);
     tud_cdc_line_coding_cb(0, &(cdc_line_coding_t){9600, 2, 2, 7});
@@ -181,6 +186,9 @@ int main(void)
     tud_cdc_line_state_cb(0, true, true);
     assert(!dtr && capturing && !active && !pads[4] && pads[5]);
     ps_capture_request(false);
+    tud_cdc_line_state_cb(0, true, false);
+    tud_cdc_line_coding_cb(0, &(cdc_line_coding_t){9600, 0, 0, 8});
+    assert(capturing && !dtr && format.baud == PROBE_UART_BAUDRATE);
     assert(!cdc_task() && !active && !capturing && !dtr && !pads[4] && !pads[5]);
     assert(!ps_capture_rx_active());
     tud_cdc_line_state_cb(0, true, false);
