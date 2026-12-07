@@ -10,6 +10,8 @@ static uint8_t submitted_ep, *submitted_buf;
 static uint16_t submitted_len;
 static bool fail_submit, reset_during_execute, timeout_during_execute;
 static bool in_worker, reset_during_retirement, check_stale_during_execute;
+static bool reopen_during_execute;
+static void open_itf(void);
 static uint8_t command_status, transfer_count = 1, transfer_status = DAP_TRANSFER_OK;
 static uint32_t mock_dpidr = 0x2ba01477u;
 
@@ -59,7 +61,13 @@ uint32_t DAP_ExecuteCommand(const uint8_t *r,uint8_t *s) {
     if (reset_during_execute) {
         reset_during_execute=false;
         /* Simulate USB reset while the other core executes a packet. */
-        in_worker=false; dap_edpt_reset(0); in_worker=true;
+        in_worker = false;
+        dap_edpt_reset(0);
+        if (reopen_during_execute) {
+            reopen_during_execute = false;
+            open_itf();
+        }
+        in_worker = true;
         assert(picospectre_dap_cancelled());
     }
     if (timeout_during_execute) {
@@ -121,6 +129,58 @@ static void exchange(const uint8_t *request, uint16_t size) {
     service();
     complete_in();
     service();
+}
+
+/* Focused independent-review scenarios D, E, F, G, I, O and R. */
+static void test_review_regressions(void) {
+    const uint8_t connect[] = {ID_DAP_Connect, 0};
+    const uint8_t read_id[] = {ID_DAP_Transfer, 0, 1, DAP_TRANSFER_RnW};
+    const uint8_t select0[] = {ID_DAP_Transfer, 0, 1, DAP_TRANSFER_A3, 0, 0, 0, 0};
+    const uint8_t block_select[] = {ID_DAP_TransferBlock, 0, 1, 0, DAP_TRANSFER_A3, 1, 0, 0, 0};
+    const uint8_t batch[] = {ID_DAP_Transfer, 0, 2, DAP_TRANSFER_A3, 1, 0, 0, 0, DAP_TRANSFER_RnW};
+    const uint8_t ap_write[] = {ID_DAP_Transfer, 0, 1, DAP_TRANSFER_A3 | 1u, 0, 0, 0, 0};
+    const uint8_t invalid[] = {ID_DAP_SWJ_Clock};
+
+    start_session();
+    exchange(connect, sizeof connect);
+    exchange(select0, sizeof select0);
+    exchange(read_id, sizeof read_id);
+    assert(snapshot().identity == PS_DAP_ID_OBSERVED);
+    check_stale_during_execute = true;
+    exchange(read_id, sizeof read_id);
+    assert(!check_stale_during_execute && snapshot().identity == PS_DAP_ID_OBSERVED); /* R */
+
+    exchange(block_select, sizeof block_select);
+    exchange(read_id, sizeof read_id);
+    assert(snapshot().identity == PS_DAP_ID_STALE); /* D */
+
+    exchange(select0, sizeof select0);
+    transfer_count = 2;
+    exchange(batch, sizeof batch);
+    transfer_count = 1;
+    exchange(read_id, sizeof read_id);
+    assert(snapshot().identity == PS_DAP_ID_STALE); /* E */
+
+    exchange(ap_write, sizeof ap_write);
+    exchange(read_id, sizeof read_id);
+    assert(snapshot().identity == PS_DAP_ID_STALE); /* F */
+
+    diagnostics.error_count = UINT32_MAX - 1u; /* Seed near saturation in the single-thread mock. */
+    exchange(invalid, sizeof invalid);
+    exchange(invalid, sizeof invalid);
+    assert(snapshot().error_count == UINT32_MAX && snapshot().last_error == PS_DAP_REJECTED); /* I */
+
+    assert(!dap_edpt_xfer_cb(0, 4, XFER_RESULT_FAILED, 0));
+    assert(snapshot().mode == PS_DAP_DISCONNECTED);
+    assert(snapshot().error_count == 1 && snapshot().last_error == PS_DAP_USB_ERROR); /* G */
+
+    start_session();
+    exchange(connect, sizeof connect);
+    exchange(select0, sizeof select0);
+    receive(read_id, sizeof read_id);
+    reset_during_execute = reopen_during_execute = true;
+    assert(step() && !reopen_during_execute);
+    assert(!response_ready && snapshot().identity == PS_DAP_ID_UNAVAILABLE); /* O */
 }
 
 static void test_diagnostics(void) {
@@ -302,5 +362,6 @@ int main(void) {
     service();
     assert(submits == before + 1 && submitted_ep == 4 && !response_ready);
     test_diagnostics();
+    test_review_regressions();
     return 0;
 }

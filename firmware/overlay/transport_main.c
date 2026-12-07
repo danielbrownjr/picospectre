@@ -22,6 +22,7 @@
 #include "fault_policy.h"
 #include "lcd_fault_rp2040.h"
 #include "lcd_service.h"
+#include "uart_capture.h"
 
 TaskHandle_t dap_taskhandle, tud_taskhandle;
 static volatile const bool offline_only = true;
@@ -101,6 +102,10 @@ int main(void) {
     if (xTaskCreate(ps_lcd_thread, "LCD", PS_LCD_STACK_WORDS, NULL,
                     tskIDLE_PRIORITY+1, &lcd_task) != pdPASS) fatal_reset();
     vTaskCoreAffinitySet(lcd_task, 1u << 0);
+    TaskHandle_t storage_task;
+    if (xTaskCreate(ps_capture_storage_thread, "CAPTURE", 512, NULL,
+                    tskIDLE_PRIORITY, &storage_task) != pdPASS) fatal_reset();
+    vTaskCoreAffinitySet(storage_task, 1u << 1);
     vTaskStartScheduler();
     fatal_reset();
     return 0;

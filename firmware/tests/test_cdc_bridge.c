@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <assert.h>
 #include "../overlay/cdc_bridge.c"
+#include "../overlay/uart_capture.c"
 
 static uart_hw_t registers;
 static uint32_t peripheral_clock = 125000000u;
 static bool pads[6], in_reset, mounted = true, suspended;
-static unsigned lcr_writes, resets;
+static unsigned lcr_writes, resets, readable, usb_reads;
+static uint64_t stamp;
 static uint32_t latched_integer, latched_fraction;
 
 void gpio_init(unsigned pin) { pads[pin] = false; }
@@ -39,8 +41,13 @@ void uart_deinit(unsigned uart)
 unsigned uart_get_reset_num(unsigned uart) { assert(uart == PROBE_UART_INTERFACE); return 23; }
 void unreset_block_num_wait_blocking(unsigned reset) { assert(in_reset && reset == 23); in_reset = false; }
 uart_hw_t *uart_get_hw(unsigned uart) { assert(uart == PROBE_UART_INTERFACE && !in_reset); return &registers; }
-bool uart_is_readable(unsigned uart) { (void)uart; return false; }
-bool uart_is_writable(unsigned uart) { (void)uart; return false; }
+bool uart_is_readable(unsigned uart) {
+    (void)uart;
+    if (!readable) return false;
+    --readable;
+    return true;
+}
+bool uart_is_writable(unsigned uart) { (void)uart; return true; }
 bool tud_mounted(void) { return mounted; }
 bool tud_suspended(void) { return suspended; }
 bool tud_cdc_connected(void) { return dtr; }
@@ -49,7 +56,54 @@ bool tud_cdc_write_clear(void) { return true; }
 uint32_t tud_cdc_write_available(void) { return 0; }
 uint32_t tud_cdc_write_char(char byte) { (void)byte; return 0; }
 uint32_t tud_cdc_write_flush(void) { return 0; }
-int32_t tud_cdc_read_char(void) { return -1; }
+int32_t tud_cdc_read_char(void) { ++usb_reads; return -1; }
+uint64_t time_us_64(void) { return stamp++; }
+
+static uint8_t mock_blocks[2][PS_CAPTURE_SECTOR_SIZE];
+static unsigned capture_passes_during_stall;
+
+static bool mock_mount(void *unused) { (void)unused; return true; }
+static bool mock_read(void *unused, uint32_t lba, uint8_t *sector) {
+    (void)unused;
+    assert(lba < 2);
+    memcpy(sector, mock_blocks[lba], PS_CAPTURE_SECTOR_SIZE);
+    return true;
+}
+static bool mock_write(void *unused, uint32_t lba, const uint8_t *sector) {
+    (void)unused;
+    assert(lba == 1);
+    const unsigned before = usb_reads;
+    /* Deterministically interleave real USB-owner UART service passes with
+     * a stalled storage callback. No card or multicore timing is simulated. */
+    for (unsigned pass = 0; pass < 10; ++pass) {
+        readable = PS_UART_BUDGET;
+        registers.dr = pass;
+        assert(!cdc_task() && !readable);
+        assert(capturing && !active && !pads[4] && pads[5] && registers.cr == 0x201);
+        ++capture_passes_during_stall;
+    }
+    assert(usb_reads == before);
+    memcpy(mock_blocks[lba], sector, PS_CAPTURE_SECTOR_SIZE);
+    return true;
+}
+
+static void verify_storage_stall(void) {
+    memset(mock_blocks, 0xff, sizeof mock_blocks);
+    memcpy(mock_blocks[0], media_magic, sizeof media_magic);
+    put32(mock_blocks[0] + 16, 1);
+    const uint16_t checksum = ps_capture_crc16(mock_blocks[0], CRC_OFFSET);
+    mock_blocks[0][CRC_OFFSET] = (uint8_t)checksum;
+    mock_blocks[0][CRC_OFFSET + 1] = (uint8_t)(checksum >> 8);
+    struct ps_capture_storage storage = {0};
+    const struct ps_capture_media media = {mock_mount, mock_read, mock_write, NULL};
+    ps_capture_storage_step(&storage, &media, &ps_uart_capture_queue, true, 0);
+    ps_capture_storage_step(&storage, &media, &ps_uart_capture_queue, true, 1);
+    ps_capture_storage_step(&storage, &media, &ps_uart_capture_queue, true, 2);
+    ps_capture_storage_step(&storage, &media, &ps_uart_capture_queue, true, 100002);
+    assert(atomic_load(&storage.state) == PS_CAPTURE_FULL);
+    assert(capture_passes_during_stall == 10);
+    assert(atomic_load(&ps_uart_capture_queue.dropped) == 64);
+}
 
 static void verify_open(uint32_t effective, uint32_t integer, uint32_t fraction, uint32_t lcr)
 {
@@ -92,4 +146,33 @@ int main(void)
     assert(!cdc_task() && !active && !pads[4] && !pads[5]);
     picospectre_cdc_session_reset();
     assert(!dtr);
+
+    suspended = false;
+    tud_cdc_line_state_cb(0, true, false);
+    verify_open(115207, 67, 52, 0x70);
+    const unsigned prior_usb_reads = usb_reads;
+    ps_capture_request(true);
+    assert(!cdc_task() && capturing && !active && !dtr);
+    assert(!pads[4] && pads[5] && registers.cr == 0x201 && !registers.dmacr);
+    tud_cdc_line_coding_cb(0, &(cdc_line_coding_t){9600, 2, 2, 7});
+    tud_cdc_line_state_cb(0, true, true);
+    picospectre_cdc_session_reset();
+    assert(capturing && !dtr && !pads[4] && pads[5]);
+    registers.dr = 0x155u; /* Framing error; counted separately from overflow. */
+    readable = 1;
+    assert(!cdc_task() && atomic_load(&ps_uart_capture_queue.rx_errors) == 1);
+    registers.dr = 0x55;
+    readable = PS_UART_BUDGET + 2u;
+    stamp = UINT32_MAX;
+    assert(!cdc_task() && readable == 2u);
+    assert(!cdc_task() && !readable && prior_usb_reads == usb_reads);
+    struct ps_capture_sample sample;
+    assert(pop(&ps_uart_capture_queue, &sample) && sample.time_us == UINT32_MAX && sample.byte == 0x55);
+    assert(pop(&ps_uart_capture_queue, &sample) && sample.time_us == UINT64_C(0x100000000));
+    verify_storage_stall();
+    ps_capture_request(false);
+    assert(!cdc_task() && !active && !capturing && !dtr && !pads[4] && !pads[5]);
+    assert(!ps_capture_rx_active());
+    tud_cdc_line_state_cb(0, true, false);
+    verify_open(115207, 67, 52, 0x70);
 }

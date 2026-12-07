@@ -137,17 +137,20 @@ def prepare(upstream, sdk, output):
         shutil.copyfile(ROOT / "overlay/clock_policy.h",
                         stage / "include/clock_policy.h")
         for name in ("lcd_dashboard.h", "lcd_spi1.h", "lcd_service.h",
-                     "lcd_fault.h", "lcd_fault_rp2040.h"):
+                     "lcd_fault.h", "lcd_fault_rp2040.h", "uart_capture.h", "capture_sd_spi.h"):
             shutil.copyfile(ROOT / "overlay" / name, stage / "include" / name)
         for name in ("lcd_dashboard.c", "lcd_spi1.c", "lcd_spi1_rp2040.c",
-                     "lcd_service.c", "lcd_service_rp2040.c"):
+                     "lcd_service.c", "lcd_service_rp2040.c", "uart_capture.c",
+                     "capture_sd_spi.c", "capture_sd_rp2040.c"):
             shutil.copyfile(ROOT / "overlay" / name, stage / "src" / name)
         patch(stage / "CMakeLists.txt", "pico_add_extra_outputs(debugprobe)",
               "target_sources(debugprobe PRIVATE src/lcd_dashboard.c src/lcd_spi1.c "
-              "src/lcd_spi1_rp2040.c src/lcd_service.c src/lcd_service_rp2040.c)\n"
+              "src/lcd_spi1_rp2040.c src/lcd_service.c src/lcd_service_rp2040.c "
+              "src/uart_capture.c src/capture_sd_spi.c src/capture_sd_rp2040.c)\n"
               "target_link_libraries(debugprobe PRIVATE hardware_spi)\n"
               "set_source_files_properties(src/lcd_dashboard.c src/lcd_spi1.c "
               "src/lcd_spi1_rp2040.c src/lcd_service.c src/lcd_service_rp2040.c "
+              "src/uart_capture.c src/capture_sd_spi.c src/capture_sd_rp2040.c "
               'PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")\n'
               "pico_add_extra_outputs(debugprobe)")
         patch(stage / "include/board_config.h",
