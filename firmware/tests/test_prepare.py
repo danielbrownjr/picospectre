@@ -36,8 +36,8 @@ class ReviewInvariantTests(unittest.TestCase):
         )
         self.write("CMakeLists.txt", self.cmake)
         self.write("boards/picospectre_geek.h", "#define PICOSPECTRE_GEEK\n")
-        self.write("src/main.c", "static volatile const bool offline_only = true;\n"
-                   "void tud_umount_cb(void) {}\n")
+        self.main = (prepare.ROOT / "overlay/transport_main.c").read_text(encoding="utf-8")
+        self.write("src/main.c", self.main)
         self.write("src/usb_descriptors.c", self.descriptor)
 
     def write(self, name, text):
@@ -71,6 +71,19 @@ class ReviewInvariantTests(unittest.TestCase):
         self.write("src/usb_descriptors.c", self.descriptor.replace("0x02", "0x06"))
         with self.assertRaisesRegex(ValueError, "CDC ACM descriptor"):
             prepare.check_review_invariants(self.root)
+
+    def test_offline_park_requires_lcd_override(self):
+        for unsafe in (
+            self.main.replace("if (offline_only || watchdog_enable_caused_reboot())",
+                              "if (watchdog_enable_caused_reboot())"),
+            self.main.replace("        ps_lcd_emergency_park();\n        park();",
+                              "        park();"),
+        ):
+            with self.subTest(unsafe=unsafe != self.main):
+                self.assertNotEqual(unsafe, self.main)
+                self.write("src/main.c", unsafe)
+                with self.assertRaisesRegex(ValueError, "LCD emergency park"):
+                    prepare.check_review_invariants(self.root)
 
     def test_unsafe_usb_reset_modes_are_rejected(self):
         flash = "PICO_USB_RESET_SUPPORT_RESET_TO_FLASH_BOOT"

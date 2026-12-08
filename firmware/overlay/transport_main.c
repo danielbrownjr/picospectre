@@ -20,6 +20,9 @@
 #include "hardware/regs/pads_bank0.h"
 #include "hardware/sync.h"
 #include "fault_policy.h"
+#include "lcd_fault_rp2040.h"
+#include "lcd_service.h"
+#include "uart_capture.h"
 
 TaskHandle_t dap_taskhandle, tud_taskhandle;
 static volatile const bool offline_only = true;
@@ -37,6 +40,7 @@ __attribute__((noreturn)) void fatal_reset(void) {
         hw_clear_bits(&pads_bank0_hw->io[pin],
                       PADS_BANK0_GPIO0_PUE_BITS | PADS_BANK0_GPIO0_PDE_BITS);
     }
+    ps_lcd_emergency_park();
     /* SDK selects both processors and peripherals for watchdog reset.
      * Retain the watchdog_enable marker so next boot parks. */
     watchdog_enable(1, false);
@@ -66,21 +70,26 @@ static void usb_thread(void *arg) {
         }
         if (tud_mounted() && !tud_suspended())
             picospectre_dap_usb_service();
-        cdc_task();
+        const bool uart_worked = cdc_task();
         if (picospectre_dap_watchdog_healthy()) watchdog_update();
+        ps_lcd_uart_status(uart_worked);
         vTaskDelay(1);
     }
 }
 int main(void) {
-    if (offline_only || watchdog_enable_caused_reboot()) park();
+    if (offline_only || watchdog_enable_caused_reboot()) {
+        ps_lcd_emergency_park();
+        park();
+    }
     bi_decl_config();
     board_init();
+    ps_lcd_spi1_rp2040_prepare();
     usb_serial_init();
     cdc_uart_init();
     dap_edpt_init();
     watchdog_enable(PS_WATCHDOG_TIMEOUT_MS, false);
     /* No task can run before the scheduler starts and affinities are set.
-     * Allocation failure cannot attach USB. Two persistent workers only. */
+     * Allocation failure cannot attach USB. */
     if (xTaskCreate(dap_thread, "DAP", 1024, NULL,
                     tskIDLE_PRIORITY+1, &dap_taskhandle) != pdPASS) fatal_reset();
     if (xTaskCreate(usb_thread, "USB", 1024, NULL,
@@ -89,6 +98,14 @@ int main(void) {
     vTaskCoreAffinitySet(dap_taskhandle, 1u << 1);
     vTaskCoreAffinitySet(tud_taskhandle, 1u << 0);
 #endif
+    TaskHandle_t lcd_task;
+    if (xTaskCreate(ps_lcd_thread, "LCD", PS_LCD_STACK_WORDS, NULL,
+                    tskIDLE_PRIORITY+1, &lcd_task) != pdPASS) fatal_reset();
+    vTaskCoreAffinitySet(lcd_task, 1u << 0);
+    TaskHandle_t storage_task;
+    if (xTaskCreate(ps_capture_storage_thread, "CAPTURE", 512, NULL,
+                    tskIDLE_PRIORITY, &storage_task) != pdPASS) fatal_reset();
+    vTaskCoreAffinitySet(storage_task, 1u << 1);
     vTaskStartScheduler();
     fatal_reset();
     return 0;

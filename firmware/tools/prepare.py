@@ -102,6 +102,12 @@ def check_review_invariants(stage):
         raise ValueError("wrong TinyUSB unmount callback")
     if "static volatile const bool offline_only = true;" not in main:
         raise ValueError("offline guard missing")
+    guarded_park = (
+        r"int main\(void\)\s*\{\s*if \(offline_only \|\| watchdog_enable_caused_reboot\(\)\) "
+        r"\{\s*ps_lcd_emergency_park\(\);\s*park\(\);\s*\}"
+    )
+    if not re.search(guarded_park, main):
+        raise ValueError("offline and watchdog startup must request LCD emergency park")
     desc = (stage / "src/usb_descriptors.c").read_text(encoding="utf-8")
     if (desc.count(CDC_ACM_CAPABILITY) != 1
             or desc.count("PICOSPECTRE_CDC_DESCRIPTOR(ITF_NUM_CDC_COM,") != 1
@@ -130,6 +136,28 @@ def prepare(upstream, sdk, output):
                         stage / "include/board_picospectre_config.h")
         shutil.copyfile(ROOT / "overlay/clock_policy.h",
                         stage / "include/clock_policy.h")
+        for name in ("lcd_dashboard.h", "lcd_spi1.h", "lcd_service.h",
+                     "lcd_fault.h", "lcd_fault_rp2040.h", "uart_capture.h", "capture_sd_spi.h",
+                     "instrumentation.h"):
+            shutil.copyfile(ROOT / "overlay" / name, stage / "include" / name)
+        for name in ("lcd_dashboard.c", "lcd_spi1.c", "lcd_spi1_rp2040.c",
+                     "lcd_service.c", "lcd_service_rp2040.c", "uart_capture.c",
+                     "capture_sd_spi.c", "capture_sd_rp2040.c", "instrumentation.c",
+                     "instrumentation_rp2040.c", "instrumentation_input.pio"):
+            shutil.copyfile(ROOT / "overlay" / name, stage / "src" / name)
+        patch(stage / "CMakeLists.txt", "pico_add_extra_outputs(debugprobe)",
+              "target_sources(debugprobe PRIVATE src/lcd_dashboard.c src/lcd_spi1.c "
+              "src/lcd_spi1_rp2040.c src/lcd_service.c src/lcd_service_rp2040.c "
+              "src/uart_capture.c src/capture_sd_spi.c src/capture_sd_rp2040.c "
+              "src/instrumentation.c src/instrumentation_rp2040.c)\n"
+              "pico_generate_pio_header(debugprobe ${CMAKE_CURRENT_LIST_DIR}/src/instrumentation_input.pio)\n"
+              "target_link_libraries(debugprobe PRIVATE hardware_spi)\n"
+              "set_source_files_properties(src/lcd_dashboard.c src/lcd_spi1.c "
+              "src/lcd_spi1_rp2040.c src/lcd_service.c src/lcd_service_rp2040.c "
+              "src/uart_capture.c src/capture_sd_spi.c src/capture_sd_rp2040.c "
+              "src/instrumentation.c src/instrumentation_rp2040.c "
+              'PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror;-fstack-usage")\n'
+              "pico_add_extra_outputs(debugprobe)")
         patch(stage / "include/board_config.h",
               "#if defined(RASPBERRYPI_DEBUG_PROBE)",
               '#if defined(PICOSPECTRE_GEEK)\n#include "board_picospectre_config.h"\n#elif defined(RASPBERRYPI_DEBUG_PROBE)')
@@ -182,6 +210,12 @@ def prepare(upstream, sdk, output):
         patch(stage / "src/probe.h",
               "void probe_set_swclk_freq(uint freq_khz);",
               "bool probe_set_swclk_hz(uint32_t hz);\nuint32_t probe_get_swclk_hz(void);")
+        patch(stage / "src/probe.c", "uint32_t probe_get_swclk_hz(void) {",
+              "/* DAP owner only. Publish the accepted request, not the estimate. */\n"
+              "uint32_t probe_requested_swclk_hz(void) { return requested_swclk_hz; }\n\n"
+              "uint32_t probe_get_swclk_hz(void) {")
+        patch(stage / "src/probe.h", "uint32_t probe_get_swclk_hz(void);",
+              "uint32_t probe_get_swclk_hz(void);\nuint32_t probe_requested_swclk_hz(void);")
         patch(stage / "src/sw_dp_pio.c",
               "/* Slight hack - we're not bitbashing so we need to set baudrate off the DAP's delay cycles.\n * Ideally we don't want calls to udiv everywhere... */\n#define MAKE_KHZ(x) (CPU_CLOCK / (2000 * ((x) + 1)))\nvolatile uint32_t cached_delay = 0;\n\n",
               "/* Clock is set directly in Hz by DAP_SWJ_Clock. */\n\n")
@@ -255,6 +289,8 @@ def prepare(upstream, sdk, output):
             raise ValueError("expected three SWD ACK exits")
         path.write_text(text.replace(old, "return probe_healthy() ? (uint8_t)ack : DAP_TRANSFER_ERROR;"), encoding="utf-8")
         # Step 3: preserve upstream license and driver registration.
+        shutil.copyfile(ROOT / "overlay/dap_diagnostics.h",
+                        stage / "include/dap_diagnostics.h")
         shutil.copyfile(ROOT / "overlay/dap_packet_policy.h",
                         stage / "include/dap_packet_policy.h")
         patch(stage / "src/tusb_edpt_handler.c",
